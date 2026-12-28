@@ -84,7 +84,9 @@ class WP(unittest.TestCase):
 class TestBasics(WP):
     def test_help_and_unknown(self):
         self.assertIn("new_commands", self.run_cli("help"))
-        self.assertIn("error", self.run_cli("definitely-not-a-command", expect=2))
+        # unknown commands exit 1 (used to exit 0/2 — an agent could not tell
+        # a typo from a success)
+        self.assertIn("error", self.run_cli("definitely-not-a-command", expect=1))
 
     def test_job_ref_grammar(self):
         jid, num = self.new_job()
@@ -154,9 +156,14 @@ class TestComplete(WP):
         self.assertIn("Free evaluation", r["notes"])
         self.assertTrue(r["end_date"])                      # date kept: it happened here
         self.assertIn("minutes", self.run_cli("complete", "#" + num, 30, "--free", expect=1)["error"])
-        # reclassify an already-closed paid-looking job
+        # reclassify an already-closed paid-looking job. The billed guard
+        # refuses a second complete that would change recorded time, so the
+        # reclassify goes through the audited path: reopen, then --free.
         j2, n2 = self.new_job("Zzzz mislabeled eval")
         self.run_cli("complete", f"#{n2}", 12)
+        err = self.run_cli("complete", f"#{n2}", "--free", expect=1)
+        self.assertIn("job-time", err["error"])
+        self.run_cli("reopen", f"#{n2}", "mislabeled eval - should have been no_charge")
         self.run_cli("complete", f"#{n2}", "--free")
         r2 = self.sql("SELECT * FROM jobs WHERE id=?", j2)[0]
         self.assertEqual((r2["labor_type"], r2["time_in_minutes"]), ("no_charge", None))
@@ -171,8 +178,13 @@ class TestComplete(WP):
         jid, num = self.new_job("Zzzz recomplete job")
         self.run_cli("complete", f"#{num}", 60)
         end = self.sql("SELECT end_date FROM jobs WHERE id=?", jid)[0][0]
-        out = self.run_cli("complete", f"#{num}", 75)
+        # same value: idempotent no-op
+        out = self.run_cli("complete", f"#{num}", 60)
         self.assertTrue(out["already_complete"])
+        # different value: refused — billed time does not move on a second
+        # complete call; correct it with job-time or reopen
+        err = self.run_cli("complete", f"#{num}", 75, expect=1)
+        self.assertIn("job-time", err["error"])
         self.assertEqual(self.sql("SELECT end_date FROM jobs WHERE id=?", jid)[0][0], end)
 
     def test_job_time(self):
@@ -379,7 +391,11 @@ class TestTickets(WP):
         self.assertNotEqual(esc["ticket"], r["ticket"])          # Ram work never joins the Escape
 
     def test_new_job_joins_open_ticket_same_vehicle_only(self):
-        t = self.run_cli("ticket", "#219")["ticket"]
+        # build our own open ticket instead of borrowing a live one — job
+        # #219 has since been completed, so its ticket is closed and a new
+        # job on 156 correctly opens a fresh ticket
+        first = self.run_cli("job", 156, "Zzzz ticket join test")
+        t = first["ticket"]["ticket"]
         out = self.run_cli("job", 156, "Tire - one")
         self.assertEqual(out["ticket"]["ticket"], t)
         other = self.fresh_vehicle()
@@ -399,7 +415,10 @@ class TestTickets(WP):
         r = self.run_cli("ticket-complete", f"#{b['job_number']}")
         self.assertEqual(r["status"], "closed")
         self.assertTrue(all(j["status"] == "complete" for j in r["jobs"]))
-        self.assertAlmostEqual(r["paid_hr"], 1.2, places=2)        # 0.4 + 0.8 from the rate card
+        # paid hours equal the ticket's own book times — the live rate card
+        # moves, so compute the expectation instead of hardcoding rates
+        expected_paid = round(sum(j["book_hr"] or 0 for j in b["ticket"]["jobs"]), 2)
+        self.assertAlmostEqual(r["paid_hr"], expected_paid, places=2)
         # same visit: more work later the same day joins the closed-today ticket
         c = self.run_cli("job", other, "Tire rotation")
         self.assertEqual(c["ticket"]["ticket"], a["ticket"]["ticket"])
