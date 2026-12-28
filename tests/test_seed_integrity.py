@@ -3,8 +3,10 @@ README makes about it: real shop shape, zero customer PII, and an export gate
 that still passes on its own output.
 """
 
+import os
 import re
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -24,10 +26,19 @@ def scalar(db, sql, params=()):
 
 
 def test_seed_row_counts_match_readme(db):
-    assert scalar(db, "SELECT COUNT(*) FROM vehicles") == 148
-    assert scalar(db, "SELECT COUNT(*) FROM jobs") == 250
-    assert scalar(db, "SELECT COUNT(*) FROM labor_times") == 79
-    assert scalar(db, "SELECT COUNT(*) FROM customers") == 0
+    assert scalar(db, "SELECT COUNT(*) FROM vehicles") == 174
+    assert scalar(db, "SELECT COUNT(*) FROM jobs") == 312
+    assert scalar(db, "SELECT COUNT(*) FROM labor_times") == 84
+    # `customers` must be absent ENTIRELY, not merely empty: the export gate
+    # drops the table wholesale, and an empty-but-present table would read as
+    # "this database has customers" to every future reader.
+    assert scalar(
+        db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='customers'"
+    ) == 0
+    # Plates are PII now (a plate is a lookup key to the registered owner,
+    # same threat model as a VIN): nulled on vehicles, redacted in history.
+    assert scalar(db, "SELECT COUNT(*) FROM vehicles WHERE plate IS NOT NULL") == 0
+    assert scalar(db, "SELECT COUNT(*) FROM plate_history WHERE plate IS NOT '[redacted]'") == 0
 
 
 def test_seed_has_no_real_vins(db):
@@ -98,13 +109,13 @@ def test_export_gate_passes_on_its_own_output(tmp_path, monkeypatch):
     assert export.main() == 0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="export gate hardcodes SRC instead of reading waypoint_paths.yaml",
-)
-def test_export_gate_reads_configured_path(tmp_path, monkeypatch):
+def test_export_gate_reads_configured_path(tmp_path):
     """waypoint_paths.yaml says scripts MUST read paths from the config, never
-    hardcode. This one hardcodes."""
+    hardcode. This used to be an xfail: the gate hardcoded SRC. The live gate
+    resolves SRC through wp_paths, which reads the config at IMPORT time — so
+    the config has to be in the environment before the process starts, which is
+    exactly how cron invokes it. Run it as a subprocess; an in-process import
+    would just hand back the already-loaded module."""
     import yaml
 
     db = tmp_path / "vehicle_data.db"
@@ -124,8 +135,22 @@ def test_export_gate_reads_configured_path(tmp_path, monkeypatch):
             }
         )
     )
-    monkeypatch.setenv("WAYPOINT_PATHS_CONFIG", str(cfg))
-    sys.path.insert(0, str(REPO / "scripts"))
-    import waypoint_export_cloud as export
-
-    assert Path(export.SRC).resolve() == db.resolve()
+    env = {**os.environ, "WAYPOINT_PATHS_CONFIG": str(cfg)}
+    # WAYPOINT_DB outranks the config by design (see conftest) — remove it so
+    # this measures the config path and nothing else.
+    env.pop("WAYPOINT_DB", None)
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys; sys.path.insert(0, {str(REPO / 'scripts')!r}); "
+            f"import waypoint_export_cloud as e; print(e.SRC)",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stderr
+    assert Path(out.stdout.strip()).resolve() == db.resolve()

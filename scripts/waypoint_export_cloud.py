@@ -47,7 +47,8 @@ import sys
 import tempfile
 from datetime import datetime
 
-SRC = os.path.expanduser("~/.hermes/data/vehicle_data.db")
+from wp_paths import DB_PATH as _WP_DB
+SRC = str(_WP_DB)
 DEFAULT_OUT = os.path.expanduser("~/.hermes/data/vehicle_data.cloud.db")
 
 REDACT = "[redacted]"
@@ -93,6 +94,14 @@ DETECTORS = {
     # local filesystem paths carry the operator's home directory into a public
     # repo and tell a reader nothing useful — the photo itself is not shipped
     "local_path": re.compile(r"(?:/home/[^\s,;)\]]+|/Users/[^\s,;)\]]+|[A-Za-z]:\\\\[^\s,;)\]]+)"),
+    # license plates, tagged or bare, in notes ("Plate RJN136", "tag: 5428UB").
+    # A plate is a lookup key to the registered owner through public records —
+    # same threat model as a VIN. The value must mix digits and letters, so
+    # "plate was replaced" / "tag reads 12345" prose never matches.
+    "plate": re.compile(
+        r"(?i)\b(?:plate|tag)\s*(?:number|no\.?|num|#|:|=|\s)?\s*"
+        r"(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{2,8}\b"
+    ),
 }
 
 # --- detector guards -------------------------------------------------------
@@ -228,6 +237,20 @@ def scrub_text(text, customer_names):
                 fired.append("known_customer")
                 text = re.sub(r"\b" + re.escape(alt) + r"\b", REDACT, text, flags=re.I)
 
+    # 4. bare name parts — the full-name pass misses a surname written alone as
+    #    a label ("C*****: come back Tuesday") and a first name left standing
+    #    next to a redacted surname ("[redacted], Fernando"). Redact every
+    #    name part long enough to be a name. Case-SENSITIVE on purpose: a
+    #    customer named Mark must not eat the word "mark" in "timing mark".
+    for full in customer_names:
+        for part in re.split(r"[,\s]+", full):
+            p = part.strip(" .-").strip()
+            if len(p) < 4 or p.lower() in {s.lower() for s in NAME_STOPWORDS}:
+                continue
+            if re.search(r"\b" + re.escape(p) + r"\b", text):
+                fired.append("known_customer_part")
+                text = re.sub(r"\b" + re.escape(p) + r"\b", REDACT, text)
+
     return text, sorted(set(fired))
 
 
@@ -245,17 +268,32 @@ def main():
     src.row_factory = sqlite3.Row
     sc = src.cursor()
 
-    customer_names = [
-        r["name"] for r in sc.execute(
-            "SELECT name FROM customers WHERE name IS NOT NULL AND TRIM(name)<>''"
-        )
-        # placeholders are not people — redacting them consumes the "Customer"
-        # anchor that the labelled-name patterns depend on
-        if r["name"].strip().lower() not in PLACEHOLDER_NAMES
-    ]
-    skipped = sc.execute(
-        "SELECT COUNT(*) FROM customers WHERE name IS NOT NULL AND TRIM(name)<>''"
-    ).fetchone()[0] - len(customer_names)
+    # The source may be an ALREADY-SCRUBBED database: the customers table is
+    # dropped wholesale by this very script, so re-running the gate on its own
+    # output (what the test suite and the pre-ship check do) must not crash on
+    # a table that is missing ON PURPOSE. With no customers table there are no
+    # known names to redact and none can leak — the pattern detectors are what
+    # guard a scrubbed copy.
+    has_customers = sc.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='customers'"
+    ).fetchone()
+    if has_customers:
+        customer_names = [
+            r["name"] for r in sc.execute(
+                "SELECT name FROM customers WHERE name IS NOT NULL AND TRIM(name)<>''"
+            )
+            # placeholders are not people — redacting them consumes the "Customer"
+            # anchor that the labelled-name patterns depend on
+            if r["name"].strip().lower() not in PLACEHOLDER_NAMES
+        ]
+        skipped = sc.execute(
+            "SELECT COUNT(*) FROM customers WHERE name IS NOT NULL AND TRIM(name)<>''"
+        ).fetchone()[0] - len(customer_names)
+    else:
+        customer_names = []
+        skipped = 0
+        print("note: no customers table in source (already scrubbed?) — "
+              "no known-name redaction applies")
     print(f"source: {SRC}")
     print(f"customer names loaded for redaction: {len(customer_names)}  (placeholders skipped: {skipped})")
 
@@ -315,6 +353,12 @@ def main():
                 if "vin" in cols:
                     i = cols.index("vin")
                     vals[i] = f"DEMO{row['id']:013d}" if vals[i] else None
+                # a plate is a lookup key to the registered owner, same as a VIN
+                if "plate" in cols:
+                    vals[cols.index("plate")] = None
+            elif "plate" in cols:
+                # plate_history.plate is NOT NULL — redact instead of nulling
+                vals[cols.index("plate")] = REDACT
             dc.execute(f"INSERT INTO {t} ({','.join(cols)}) VALUES ({placeholders})", vals)
             if touched:
                 scrubbed_rows += 1

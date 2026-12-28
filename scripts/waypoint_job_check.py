@@ -19,7 +19,8 @@ import urllib.request
 import json
 from datetime import datetime, timedelta
 
-DB_PATH = os.path.expanduser("~/.hermes/data/vehicle_data.db")
+# DB path, connection and work-week window all come from vehicle_db — one implementation, one config.
+import vehicle_db
 LAT, LON = 34.99, -81.03  # Rock Hill, SC
 
 # Service checklist — ordered for display
@@ -37,33 +38,22 @@ SERVICES = [
 
 HOURS_GOAL = 27
 
+# Mason's pay (from him, 2026-12-16). Commission rate is DERIVED from his Nov-2026
+# check ($900 + $244.10 = 10.85 booked hrs over 27 at $22.50) — unverified until
+# he reads it off a pay stub. Detail: skill labor-and-pay.md.
+BASE_WEEKLY_PAY = 900.00      # guaranteed: 40 clock hrs × $22.50
+COMMISSION_THRESHOLD = 27.0   # booked hrs/wk before commission starts
+COMMISSION_RATE = 22.50       # $ per booked hour over the threshold (derived, unverified)
+
 
 # ---------------------------------------------------------------------------
 # Date helpers
 # ---------------------------------------------------------------------------
 
 def get_work_week_bounds():
-    """
-    Return (monday_str, saturday_str) for the current work week.
-    Work week = Monday through Saturday.
-    On Sunday, returns the previous Mon-Sat window.
-    Both values are YYYY-MM-DD strings for SQLite DATE() comparison.
-    """
-    now = datetime.now()
-    dow = now.weekday()  # Mon=0, Sun=6
-    if dow == 6:
-        # Sunday — look back at last completed work week
-        days_back = 6  # back to Monday
-    else:
-        days_back = dow  # 0 on Monday, 5 on Saturday
-    monday = now - timedelta(days=days_back)
-    saturday = monday + timedelta(days=5)
-    return monday.strftime("%Y-%m-%d"), saturday.strftime("%Y-%m-%d")
+    """(monday, saturday) YYYY-MM-DD — delegates to vehicle_db.work_week_window (single implementation)."""
+    return vehicle_db.work_week_window()
 
-
-# ---------------------------------------------------------------------------
-# Data queries — single source of truth for hours
-# ---------------------------------------------------------------------------
 
 def get_weekly_hours():
     """
@@ -73,7 +63,7 @@ def get_weekly_hours():
     Returns (hours_float, minutes_int, job_count).
     """
     monday, saturday = get_work_week_bounds()
-    conn = sqlite3.connect(DB_PATH)
+    conn = vehicle_db.get_connection()
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
     c.execute("""
@@ -100,7 +90,7 @@ def get_weekly_job_breakdown():
     Each entry: {vehicle, description, minutes, date}
     """
     monday, saturday = get_work_week_bounds()
-    conn = sqlite3.connect(DB_PATH)
+    conn = vehicle_db.get_connection()
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
     c.execute("""
@@ -126,7 +116,7 @@ def get_services_done_this_week():
     Return a set of service keys that appear in completed job descriptions this week.
     """
     monday, saturday = get_work_week_bounds()
-    conn = sqlite3.connect(DB_PATH)
+    conn = vehicle_db.get_connection()
     c = conn.cursor()
     c.execute("""
         SELECT description
@@ -152,17 +142,34 @@ def get_services_done_this_week():
     return done
 
 
+def _customer_join(cursor):
+    """The exported seed ships no customers table at all (PII — it never
+    exports). Live installs have it; degrade to plate-only rows instead of
+    crashing when it is absent."""
+    has_customers = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='customers'"
+    ).fetchone() is not None
+    if has_customers:
+        return "LEFT JOIN customers cu ON v.customer_id = cu.id"
+    return "LEFT JOIN (SELECT NULL AS id, NULL AS name) cu ON 0"
+
+
 def get_active_jobs():
     """Return all open/active jobs ordered by priority then start date."""
-    conn = sqlite3.connect(DB_PATH)
+    conn = vehicle_db.get_connection()
     conn.row_factory = sqlite3.Row
+    import wp_tickets
+    wp_tickets.ensure_ticket_schema(conn)
+    conn.commit()
     c = conn.cursor()
-    c.execute("""
+    c.execute(f"""
         SELECT j.id, j.job_number, j.description, j.status, j.start_date,
-               j.priority, v.year, v.make, v.model, cu.name AS customer_name
+               j.priority, v.year, v.make, v.model, cu.name AS customer_name,
+               t.ticket_number
         FROM jobs j
         JOIN vehicles v ON j.vehicle_id = v.id
-        LEFT JOIN customers cu ON v.customer_id = cu.id
+        {_customer_join(c)}
+        LEFT JOIN tickets t ON t.id = j.ticket_id
         WHERE j.status IN ('open', 'active')
         ORDER BY
             CASE j.priority
@@ -184,15 +191,20 @@ def get_held_over_jobs():
     These are the carry-overs — customer cars waiting from a prior day.
     """
     today = datetime.now().strftime("%Y-%m-%d")
-    conn = sqlite3.connect(DB_PATH)
+    conn = vehicle_db.get_connection()
     conn.row_factory = sqlite3.Row
+    import wp_tickets
+    wp_tickets.ensure_ticket_schema(conn)
+    conn.commit()
     c = conn.cursor()
-    c.execute("""
+    c.execute(f"""
         SELECT j.id, j.job_number, j.description, j.status, j.start_date,
-               j.priority, v.year, v.make, v.model, cu.name AS customer_name
+               j.priority, v.year, v.make, v.model, cu.name AS customer_name,
+               t.ticket_number
         FROM jobs j
         JOIN vehicles v ON j.vehicle_id = v.id
-        LEFT JOIN customers cu ON v.customer_id = cu.id
+        {_customer_join(c)}
+        LEFT JOIN tickets t ON t.id = j.ticket_id
         WHERE j.status IN ('open', 'active')
           AND DATE(j.start_date) < ?
         ORDER BY j.start_date ASC
@@ -251,7 +263,7 @@ def get_weekly_payment_split():
     payment_status column does not exist yet, so an old DB cannot break the report.
     """
     monday, saturday = get_work_week_bounds()
-    conn = sqlite3.connect(DB_PATH)
+    conn = vehicle_db.get_connection()
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
     try:
@@ -300,6 +312,49 @@ def payment_block(hours):
     return line
 
 
+def get_outstanding_loaned_prior():
+    """
+    Completed, time-bearing jobs still 'loaned' (worked, unpaid) whose completion
+    date falls BEFORE the current work week. The weekly Money line only looks at
+    the current week, so older uncollected work (a financed engine, a supplier-paid
+    warranty) would otherwise sit unseen: the catch-all that nags on it.
+    """
+    monday, _ = get_work_week_bounds()
+    conn = vehicle_db.get_connection()
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("""
+        SELECT j.description, j.time_in_minutes,
+               DATE(COALESCE(j.end_date, j.start_date)) AS d,
+               v.year, v.make, v.model
+        FROM jobs j JOIN vehicles v ON v.id = j.vehicle_id
+        WHERE j.payment_status = 'loaned' AND j.status = 'complete'
+          AND j.time_in_minutes IS NOT NULL AND j.time_in_minutes > 0
+          AND DATE(COALESCE(j.end_date, j.start_date)) < ?
+        ORDER BY d ASC
+    """, (monday,)).fetchall()
+    conn.close()
+    return rows
+
+
+def outstanding_block():
+    """Unpaid work from BEFORE this week — the money the weekly split can't see."""
+    rows = get_outstanding_loaned_prior()
+    if not rows:
+        return None
+    by_veh = {}
+    for r in rows:
+        key = f"{r['year']} {r['make']} {r['model']}"
+        b = by_veh.setdefault(key, {"mins": 0, "n": 0, "oldest": r["d"]})
+        b["mins"] += r["time_in_minutes"]
+        b["n"] += 1
+        if r["d"] < b["oldest"]:
+            b["oldest"] = r["d"]
+    total = sum(b["mins"] for b in by_veh.values()) / 60
+    parts = [f"{veh} — {b['mins']/60:.1f} hr ({b['n']} job{'s' if b['n'] != 1 else ''}, since {b['oldest']})"
+             for veh, b in by_veh.items()]
+    return f"⚠️ **Unpaid (older weeks):** {total:.1f} hr outstanding · " + "; ".join(parts)
+
+
 def get_banked_jobs():
     """
     Book time sitting in jobs that are NOT finished yet — the quoted hours the
@@ -307,7 +362,7 @@ def get_banked_jobs():
     reported on its own line and never added to the 27-hour goal. Degrades to an
     empty list if the booked_minutes column does not exist yet.
     """
-    conn = sqlite3.connect(DB_PATH)
+    conn = vehicle_db.get_connection()
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute("""
@@ -346,6 +401,27 @@ def banked_block(hours, banked):
     return line + "\n" + position
 
 
+def paycheck_block(hours, banked_hours, loaned_hours=0.0):
+    """
+    Projected paycheck from PAID hours: $900 base + $22.50 (derived, unverified)
+    per paid hour past 27. Loaned (worked-but-uncollected) hours don't trigger
+    commission until they clear, so they're subtracted from the trigger math and
+    reported as pending. Banked hours are quotes, not promises — the ceiling is
+    'if it all closes', not a forecast.
+    """
+    paid_hours = hours - loaned_hours
+    current = BASE_WEEKLY_PAY + max(0.0, paid_hours - COMMISSION_THRESHOLD) * COMMISSION_RATE
+    ceiling = BASE_WEEKLY_PAY + max(0.0, paid_hours + banked_hours - COMMISSION_THRESHOLD) * COMMISSION_RATE
+    if banked_hours > 0 and ceiling > current:
+        line = (f"💵 **Check (est.):** ${current:,.2f} as it stands"
+                f" — all banked closes this week → ${ceiling:,.2f}")
+    else:
+        line = f"💵 **Check (est.):** ${current:,.2f} as it stands — no banked work to lift it"
+    if loaned_hours > 0:
+        line += f" ({loaned_hours:.1f} hr uncollected — not counted)"
+    return line
+
+
 def hours_block(hours, job_count):
     monday, saturday = get_work_week_bounds()
     if hours >= HOURS_GOAL:
@@ -358,12 +434,19 @@ def hours_block(hours, job_count):
         pace = f"{per_day}/day needed over {days_left} day{'s' if days_left != 1 else ''}" if days_left > 0 else "last day — push it"
         head = f"⏱ **Hours:** {hours:.1f}/27 billed — {remaining} to go ({pace})"
     lines = [head]
-    bb = banked_block(hours, get_banked_jobs())
+    banked = get_banked_jobs()
+    bb = banked_block(hours, banked)
     if bb:
         lines.append(bb)
+    banked_hours = sum(j["booked_minutes"] for j in banked) / 60 if banked else 0.0
+    _buckets, _ = get_weekly_payment_split()
+    lines.append(paycheck_block(hours, banked_hours, _buckets.get("loaned", 0.0)))
     pay = payment_block(hours)
     if pay:
         lines.append(pay)
+    out = outstanding_block()
+    if out:
+        lines.append(out)
     return "\n".join(lines)
 
 
@@ -394,8 +477,9 @@ def open_jobs_block(jobs, header="**Open Jobs"):
         if j['customer_name']:
             vehicle += f" ({j['customer_name']})"
         job_id = j['job_number'] or f"#{j['id']}"
+        tk = f"T{j['ticket_number']} " if 'ticket_number' in j.keys() and j['ticket_number'] else ""
         pri = f" 🚨" if j['priority'] == 'rush' else (" ⚡" if j['priority'] == 'high' else "")
-        lines.append(f"  • {vehicle} — {job_id}: {j['description']}{pri}")
+        lines.append(f"  • {tk}{vehicle} — {job_id}: {j['description']}{pri}")
     return "\n".join(lines)
 
 

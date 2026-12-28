@@ -9,7 +9,7 @@ usage: amsoil_fetch_save.py <url> <out_file>
 import os
 import sys
 
-sys.path.insert(0, os.path.expanduser("~/.hermes/scripts"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from waypoint_batch_specs import fetch  # noqa: E402
 
 

@@ -13,6 +13,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from wp_common import normalize_make
+
 try:
     import yaml  # PyYAML; used to read waypoint_paths.yaml
 except ImportError:  # pragma: no cover — keep import-time failure mode obvious if PyYAML missing
@@ -20,62 +22,16 @@ except ImportError:  # pragma: no cover — keep import-time failure mode obviou
 
 # Path config lives at ~/.hermes/data/waypoint_paths.yaml by default.
 # Override via env var WAYPOINT_PATHS_CONFIG for alternate installs / tests.
-_CONFIG_ENV = "WAYPOINT_PATHS_CONFIG"
-_DEFAULT_CONFIG = "~/.hermes/data/waypoint_paths.yaml"
-_CONFIG_SCHEMA_VERSION = 1  # bump in waypoint_paths.yaml when path keys change
-
-
-def _load_paths_config():
-    """Load path config from WAYPOINT_PATHS_CONFIG (or default). Returns dict of paths
-    as pathlib.Path objects (already ~-expanded).
-
-    `WAYPOINT_DB` overrides `paths.vehicle_database`, and works with NO config file
-    at all — a fresh clone has no waypoint_paths.yaml, and the install instructions
-    tell people to set that variable, so it has to be enough on its own.
-
-    Raises FileNotFoundError if there is neither a config nor WAYPOINT_DB — caller
-    decides whether to fail loudly or fall back. We deliberately fail loud: silent
-    fallback to a hardcoded path was the bug this refactor was meant to prevent.
-    """
-    env_db = os.environ.get("WAYPOINT_DB")
-    config_path = Path(os.environ.get(_CONFIG_ENV, _DEFAULT_CONFIG)).expanduser()
-
-    if not config_path.exists():
-        if env_db:
-            return {"vehicle_database": Path(os.path.expanduser(env_db))}
-        raise FileNotFoundError(
-            f"No path config at {config_path}, and WAYPOINT_DB is not set. "
-            f"Either copy config/waypoint_paths.example.yaml to {config_path} "
-            f"and edit it, or set WAYPOINT_DB=/path/to/vehicle_data.db"
-        )
-
-    if yaml is None:
-        raise RuntimeError(
-            f"PyYAML required to read {config_path}. `pip install pyyaml`."
-        )
-    with open(config_path) as f:
-        cfg = yaml.safe_load(f)
-    if cfg.get("version") != _CONFIG_SCHEMA_VERSION:
-        raise RuntimeError(
-            f"Path config schema mismatch (got {cfg.get('version')}, "
-            f"expected {_CONFIG_SCHEMA_VERSION}). Update {_CONFIG_SCHEMA_VERSION} "
-            f"in scripts/vehicle_db.py or bump the config's version field."
-        )
-    # YAML does not expand ~ — do it here so callers get ready-to-use Path objects.
-    paths = {k: Path(os.path.expanduser(v)) for k, v in cfg["paths"].items()}
-    if env_db:
-        # Explicit environment override beats the config file, so a caller can
-        # sandbox the whole script without editing a shared config.
-        paths["vehicle_database"] = Path(os.path.expanduser(env_db))
-    return paths
+from wp_paths import load_paths_config as _load_paths_config  # single path loader
 
 
 _paths = _load_paths_config()
 DB_PATH = _paths["vehicle_database"]
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -135,6 +91,8 @@ def init_db():
         -- time_in_minutes (actual time worked) so booked-vs-actual survives
         -- job completion and in-progress work can be reported as banked hours.
         booked_minutes REAL,
+        -- own = paid labor; warranty/outside_shop/no_charge/included_in carry NULL time on purpose
+        labor_type TEXT NOT NULL DEFAULT 'own' CHECK(labor_type IN ('own','warranty','outside_shop','no_charge','included_in')),
         total_parts_cost REAL,
         total_labor_cost REAL,
         notes TEXT,
@@ -156,15 +114,18 @@ def init_db():
         unit_cost REAL,
         supplier TEXT,
         notes TEXT,
+        created_at TEXT DEFAULT (datetime('now', 'localtime')),
         -- Soft delete: a removed row is timestamped, never destroyed, so a
         -- mistake stays recoverable. Reads must filter `deleted_at IS NULL`.
         deleted_at TEXT,
-        created_at TEXT DEFAULT (datetime('now', 'localtime')),
         FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
     );
 
     -- Audit trail for every soft delete. The snapshot column holds the whole
     -- row as JSON so `undelete` can restore it without a physical backup.
+    -- Part of the CORE schema (not an ensure_* migration) because the
+    -- closed-job correction path in complete_job writes here, and a fresh
+    -- install must be able to record a correction before any helper ran.
     CREATE TABLE IF NOT EXISTS deletions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         entity TEXT NOT NULL,
@@ -512,19 +473,118 @@ def _key_args(year, make, model, trim, engine_size, transmission):
             trim, engine_size, transmission)
 
 
+# ---------------------------------------------------------------------------
+# ENGINE IDENTITY (2026-11-11)
+#
+# The spec tables key on "6.4L V8"; NHTSA hands back "6.4 V-Shaped Gasoline".
+# Exact-string matching between the two made a full-identity lookup MISS a row
+# that existed, and a bare year/make/model lookup return the FIRST row for any
+# engine (a 6.7 Cummins would have been served 6.4 Hemi oil). Every spec read and
+# write now goes through these helpers: one canonical string, one displacement
+# comparison.
+# ---------------------------------------------------------------------------
+_ENGINE_LAYOUT = (("V-SHAPED", "V"), ("V-TYPE", "V"), ("IN-LINE", "I"), ("INLINE", "I"),
+                  ("STRAIGHT", "I"), ("HORIZONTALLY OPPOSED", "H"), ("BOXER", "H"),
+                  ("FLAT", "H"), ("W-SHAPED", "W"), ("ROTARY", "R"))
+
+# Makes whose VIN position 8 is the engine code (checked against every vehicle in
+# this DB on 2026-11-11: 0 mismatches). Toyota, Nissan, Honda, Volvo, Mazda and the
+# German makes do NOT reliably encode the engine there — never infer for them.
+VIN8_ENGINE_MAKES = {"CHRYSLER", "DODGE", "JEEP", "RAM", "FORD", "LINCOLN", "MERCURY",
+                     "CHEVROLET", "GMC", "BUICK", "CADILLAC", "PONTIAC", "SATURN",
+                     "HYUNDAI", "KIA", "MITSUBISHI"}
+
+
+def engine_disp(s):
+    """'6.4 V-Shaped Gasoline' / '6.4L V8' / '6.4' -> '6.4'. None if no displacement."""
+    if s is None:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)", str(s))
+    if not m:
+        return None
+    try:
+        return f"{float(m.group(1)):.1f}"
+    except ValueError:
+        return None
+
+
+def canonical_engine(engine_size, cylinders=None):
+    """Return the spec-table form: '6.4L V8', '2.0L I4', '1.4L 4-cyl', '6.7L I6 Diesel'.
+
+    Already-canonical strings come back unchanged. Unknown layout keeps the cylinder
+    count without inventing a layout (a 4-cyl could be a boxer)."""
+    if not engine_size:
+        return engine_size
+    s = str(engine_size).strip()
+    if re.match(r"^\d+(?:\.\d+)?L\b", s, re.I):
+        return s                      # already canonical ("6.4L V8", "2.0L")
+    disp = engine_disp(s)
+    if not disp:
+        return s
+    up = s.upper()
+    layout = next((v for k, v in _ENGINE_LAYOUT if k in up), None)
+    cyl = None
+    if cylinders and str(cylinders).strip().isdigit():
+        cyl = str(int(str(cylinders).strip()))
+    if not cyl:
+        m = re.search(r"\b([VIHW])\s?(\d{1,2})\b", up)
+        if m:
+            layout, cyl = layout or m.group(1), m.group(2)
+    out = f"{disp}L"
+    if cyl:
+        out += f" {layout}{cyl}" if layout else f" {cyl}-cyl"
+    if "DIESEL" in up:
+        out += " Diesel"
+    return out
+
+
+def vin_engine_digit(vin, make):
+    """VIN position 8 when this make encodes the engine there, else None."""
+    v = (vin or "").strip().upper()
+    if len(v) != 17 or normalize_make(make) not in VIN8_ENGINE_MAKES:
+        return None
+    return v[7]
+
+
+def _match_engine_rows(rows, engine_size=None, trim=None):
+    """Filter spec rows for one configuration by engine DISPLACEMENT and trim.
+
+    - engine given: rows whose displacement matches; if none, rows with no engine at all.
+    - trim given: prefer rows with that trim, else rows with no trim (NULL = any trim).
+    """
+    rows = [dict(r) for r in rows]
+    if engine_size:
+        want = engine_disp(engine_size)
+        hit = [r for r in rows if engine_disp(r.get("engine_size")) == want]
+        rows = hit or [r for r in rows if not r.get("engine_size")]
+    if trim:
+        t = str(trim).strip().upper()
+        exact = [r for r in rows if (r.get("trim") or "").strip().upper() == t]
+        rows = exact or [r for r in rows if not (r.get("trim") or "").strip()]
+    return rows
+
+
 def get_spec(year, make, model, trim=None, engine_size=None, transmission=None):
-    """Look up a spec row for an exact key. Returns a dict with provenance, or None."""
+    """Look up the BASE spec row for a configuration. Returns a dict or None.
+
+    Engine matches on displacement ("6.4 V-Shaped Gasoline" == "6.4L V8"); a NULL
+    trim row serves any trim. vehicle_specs has no transmission column (transmission
+    rows live in transmission_specs), so `transmission` is accepted and ignored —
+    the old exact-key SQL referenced a column that does not exist.
+    With no engine given and rows for more than one engine, returns None: picking
+    the first row is how a diesel gets served gas-engine oil."""
     conn = get_connection()
-    row = conn.execute(
+    rows = conn.execute(
         """SELECT * FROM vehicle_specs
            WHERE year=? AND UPPER(make)=UPPER(?) AND UPPER(model)=UPPER(?)
-             AND COALESCE(trim,'')      = COALESCE(?,'')
-             AND COALESCE(engine_size,'')= COALESCE(?,'')
-             AND COALESCE(transmission,'')=COALESCE(?,'')""",
-        _key_args(year, make, model, trim, engine_size, transmission),
-    ).fetchone()
+           ORDER BY verified_on_vehicle DESC, id""",
+        (year, (make or "").upper().strip(), (model or "").strip()),
+    ).fetchall()
     conn.close()
-    return dict(row) if row else None
+    rows = _match_engine_rows(rows, engine_size, trim)
+    if not engine_size and len({engine_disp(r.get("engine_size")) for r in rows}) > 1:
+        return None
+    return rows[0] if rows else None
 
 
 def add_spec(year, make, model, trim=None, engine_size=None, transmission=None,
@@ -579,15 +639,20 @@ def add_spec(year, make, model, trim=None, engine_size=None, transmission=None,
     if not vals:
         return None, "no spec values supplied"
 
+    engine_size = canonical_engine(engine_size)
     conn = get_connection()
     c = conn.cursor()
-    existing = c.execute(
-        """SELECT id, verified_on_vehicle FROM vehicle_specs
-           WHERE year=? AND UPPER(make)=UPPER(?) AND UPPER(model)=UPPER(?)
-             AND COALESCE(trim,'')       = COALESCE(?,'')
-             AND COALESCE(engine_size,'')= COALESCE(?,'')""",
-        (year, (make or "").upper().strip(), model, trim, engine_size),
-    ).fetchone()
+    # Same configuration = same year/make/model, same DISPLACEMENT, same trim (NULL
+    # trim only matches NULL here: a write must not overwrite a trim-specific row).
+    existing = None
+    for r in c.execute(
+            """SELECT id, verified_on_vehicle, engine_size, trim FROM vehicle_specs
+               WHERE year=? AND UPPER(make)=UPPER(?) AND UPPER(model)=UPPER(?)""",
+            (year, (make or "").upper().strip(), model)).fetchall():
+        if (engine_disp(r["engine_size"]) == engine_disp(engine_size)
+                and (r["trim"] or "").strip().upper() == (trim or "").strip().upper()):
+            existing = r
+            break
 
     now = _dt.now().isoformat(timespec="seconds")
     if existing:
@@ -651,6 +716,7 @@ def add_trans_spec(year, make, model, engine_size, transmission,
     if not vals:
         return None, "no transmission spec values supplied"
 
+    engine_size = canonical_engine(engine_size)
     conn = get_connection()
     c = conn.cursor()
     existing = c.execute(
@@ -794,30 +860,26 @@ def spec_candidates(year, make, model, engine_size=None, trim=None):
     mk = (make or "").upper().strip()
     mdl = (model or "").strip()
 
-    sql = """SELECT * FROM vehicle_specs
-             WHERE year=? AND UPPER(make)=UPPER(?) AND UPPER(model)=UPPER(?)"""
-    args = [year, mk, mdl]
-    if engine_size:
-        sql += " AND COALESCE(engine_size,'')=COALESCE(?,'')"
-        args.append(engine_size)
-    if trim:
-        sql += " AND COALESCE(trim,'')=COALESCE(?,'')"
-        args.append(trim)
-    base = conn.execute(sql, args).fetchone()
-
-    tsql = """SELECT * FROM transmission_specs
-              WHERE year=? AND UPPER(make)=UPPER(?) AND UPPER(model)=UPPER(?)"""
-    targs = [year, mk, mdl]
-    if engine_size:
-        tsql += " AND COALESCE(engine_size,'')=COALESCE(?,'')"
-        targs.append(engine_size)
-    tsql += " ORDER BY verified_on_vehicle DESC, transmission, id"
-    trans = conn.execute(tsql, targs).fetchall()
-
+    rows = conn.execute(
+        """SELECT * FROM vehicle_specs
+           WHERE year=? AND UPPER(make)=UPPER(?) AND UPPER(model)=UPPER(?)
+           ORDER BY verified_on_vehicle DESC, id""", (year, mk, mdl)).fetchall()
+    trows = conn.execute(
+        """SELECT * FROM transmission_specs
+           WHERE year=? AND UPPER(make)=UPPER(?) AND UPPER(model)=UPPER(?)
+           ORDER BY verified_on_vehicle DESC, transmission, id""", (year, mk, mdl)).fetchall()
     conn.close()
+
+    rows = _match_engine_rows(rows, engine_size, trim)
+    trans = _match_engine_rows(trows, engine_size)
+    engines = sorted({r.get("engine_size") or "(no engine)" for r in rows})
+    # No engine given and more than one engine on file: refuse to pick. The caller
+    # gets the engine list instead of whichever row happened to be first.
+    if not engine_size and len({engine_disp(r.get("engine_size")) for r in rows}) > 1:
+        return {"base": None, "transmissions": [], "ambiguous_engines": engines}
     return {
-        "base": dict(base) if base else None,
-        "transmissions": [dict(t) for t in trans],
+        "base": rows[0] if rows else None,
+        "transmissions": trans,
     }
 
 
@@ -991,6 +1053,7 @@ def queue_spec_job(vehicle_id=None, vin=None, year=None, make=None, model=None,
         return None, "skipped: need at least year, make, model"
 
     make = (make or "").upper().strip()
+    engine_size = canonical_engine(engine_size)
 
     # Skip only if the CONFIGURATION already has specs. Transmission is no
     # longer part of this test: a config can have several transmission options
@@ -1003,13 +1066,12 @@ def queue_spec_job(vehicle_id=None, vin=None, year=None, make=None, model=None,
     # Dedupe on the CONFIGURATION, not the vehicle and not the transmission.
     # Keying on transmission demanded a fact the research itself must supply,
     # which is why the queue could never start.
-    dupe = c.execute(
-        """SELECT id FROM spec_jobs
+    dupe = next((r for r in c.execute(
+        """SELECT id, engine_size FROM spec_jobs
            WHERE year=? AND UPPER(make)=UPPER(?) AND UPPER(model)=UPPER(?)
-             AND COALESCE(engine_size,'')= COALESCE(?,'')
              AND status IN ('pending','running','needs_review')""",
-        (year, make, model, engine_size),
-    ).fetchone()
+        (year, make, model)).fetchall()
+        if engine_disp(r["engine_size"]) == engine_disp(engine_size)), None)
     if dupe:
         conn.close()
         return dupe["id"], "skipped: already queued"
@@ -1084,6 +1146,7 @@ def enqueue_backfill(reason="backfill", limit=None):
 def add_vehicle(year, make, model, vin=None, trim=None, customer_name=None, customer_phone=None, engine_size=None, transmission=None, mileage_in=None, notes=None, customer_id=None, customer_email=None):
     """Add a vehicle. PII stays in `customers` — passing a name/phone here
     resolves-or-creates the customer row and stores only the link."""
+    make = normalize_make(make)
     if customer_id is None and (customer_name or customer_phone or customer_email):
         customer_id = find_or_create_customer(customer_name, customer_phone, customer_email)
     conn = get_connection()
@@ -1157,6 +1220,7 @@ def add_differential(year, make, model, position, variant, confidence="unverifie
     return rid, "written"
 
 def find_vehicle(year, make, model):
+    make = normalize_make(make)
     conn = get_connection()
     c = conn.cursor()
     c.execute("SELECT * FROM vehicles WHERE year=? AND make=? AND model=? ORDER BY id DESC LIMIT 5", (year, make, model))
@@ -1164,38 +1228,109 @@ def find_vehicle(year, make, model):
     conn.close()
     return rows
 
-def _match_booked_minutes(description):
+def _labor_row_is_scoped(row):
+    """True when a labor_times row names a vehicle at all (make/model/year/generation)."""
+    return bool(row["make"] or row["model"] or row["year_start"] or row["year_end"] or row["generation"])
+
+
+def _labor_row_fits(row, make, model, year, generation=None):
+    """True when a labor_times row is scoped to this vehicle.
+
+    Deliberately the same rules as lookup_labor_time()'s vehicle query: make and model
+    must match when the row names them, the year must fall inside the row's range
+    (year_start <= year <= year_end), and a row that names a generation only applies
+    when the vehicle has that generation. A row naming none of those is generic.
+
+    The automatic booking and the interactive lookup must not disagree about what a
+    service costs, so if one of these rules changes, change both.
+    """
+    if not _labor_row_is_scoped(row):
+        return False
+    if not (make and model and year):
+        return False
+    if row["make"] and str(row["make"]).strip().lower() != str(make).strip().lower():
+        return False
+    if row["model"] and str(row["model"]).strip().lower() != str(model).strip().lower():
+        return False
+    if row["year_start"] and int(row["year_start"]) > int(year):
+        return False
+    if row["year_end"] and int(row["year_end"]) < int(year):
+        return False
+    if row["generation"] and not (
+        generation and str(generation).strip().lower() == str(row["generation"]).strip().lower()
+    ):
+        return False
+    return True
+
+
+def _match_booked_minutes(description, vehicle_id=None):
     """Best-effort book time for a job description, straight from labor_times.
 
-    Matches the LONGEST labor_times.service string contained in the description,
-    so a specific entry ("Head Gasket Replacement", 22.0 hr) beats a generic one
-    ("Oil Change", 0.4 hr) inside the same sentence.
+    A vehicle-specific row — one naming a make, model or year range — beats a generic
+    row for the same service, because that is what those columns are for. The MINI
+    Cooper Hardtop's 0.3 hr oil change is real, and until now it could never win: the
+    query selected only `service` and `hours`, so the specific row and the generic 0.4
+    tied on string length and the winner was whichever row the unordered SELECT
+    returned first.
+
+    Among rows of equal specificity the LONGEST service string contained in the
+    description wins, so "Head Gasket Replacement" (22.0 hr) beats "Oil Change" in the
+    same sentence.
+
+    Without a vehicle (or if it cannot be read) nothing can be judged specific, so this
+    falls back to the longest-string match — the old behaviour, and still deterministic.
+
     Returns (minutes, service_name) or (None, None) when nothing matches.
     """
     if not description:
         return None, None
+
+    make = model = year = generation = None
     conn = get_connection()
     c = conn.cursor()
     try:
-        rows = c.execute("SELECT service, hours FROM labor_times WHERE hours > 0").fetchall()
+        rows = c.execute("SELECT service, hours, make, model, year_start, year_end, generation "
+                         "FROM labor_times WHERE hours > 0").fetchall()
+        if vehicle_id is not None:
+            v = c.execute("SELECT * FROM vehicles WHERE id=?", (vehicle_id,)).fetchone()
+            if v:
+                make, model, year = v["make"], v["model"], v["year"]
+                generation = v["generation"] if "generation" in v.keys() else None
     except sqlite3.Error:
         rows = []
     conn.close()
+
     desc = description.lower()
-    best = None  # (minutes, service)
+    best = None  # ((specific, len(service)), minutes, service)
     for r in rows:
         svc = (r["service"] or "").strip().lower()
-        if svc and svc in desc and (best is None or len(svc) > len(best[1])):
-            best = (round(r["hours"] * 60, 1), svc)
-    return (best[0], best[1]) if best else (None, None)
+        if not svc or svc not in desc:
+            continue
+        # A row scoped to a DIFFERENT car is not a candidate at all — skip it. Demoting
+        # it into the generic tier let a RAM's 4.0 hr "Alternator Replacement" book onto
+        # a Civic whenever it won on string length, while lookup_labor_time() excludes
+        # such rows outright. The automatic booking and the interactive lookup have to
+        # agree. With no vehicle to judge against, every scoped row is skipped, so only
+        # genuinely generic rates can apply.
+        if _labor_row_is_scoped(r) and not _labor_row_fits(r, make, model, year, generation):
+            continue
+        specific = 1 if _labor_row_is_scoped(r) else 0
+        key = (specific, len(svc))
+        if best is None or key > best[0]:
+            best = (key, round(r["hours"] * 60, 1), svc)
+    if best is None:
+        return None, None
+    return best[1], best[2]
 
 
 def add_job(vehicle_id, description, short_desc=None, job_number=None, priority='normal',
-            mileage_at_service=None, booked_minutes=None):
+            mileage_at_service=None, booked_minutes=None, new_ticket=False):
+    """Create an ACTIVE job and put it on the vehicle's ticket (wp_tickets: one ticket per
+    visit; a new job joins the vehicle's open ticket unless new_ticket=True)."""
     ensure_booked_column()
     booked_from = None
     if booked_minutes is None:
-        booked_minutes, booked_from = _match_booked_minutes(description)
+        booked_minutes, booked_from = _match_booked_minutes(description, vehicle_id)
     conn = get_connection()
     c = conn.cursor()
     if not job_number:
@@ -1210,6 +1345,8 @@ def add_job(vehicle_id, description, short_desc=None, job_number=None, priority=
     job_id = c.lastrowid
     conn.commit()
     conn.close()
+    import wp_tickets
+    wp_tickets.attach_job(job_id, new_ticket=new_ticket)
     return job_id
 
 def ensure_booked_column():
@@ -1278,14 +1415,18 @@ def complete_job(job_id, total_parts_cost=None, total_labor_cost=None,
             return 3  # refused: this would rewrite billed values on a closed job
         if changing:
             # Deliberate correction. Recorded, so the change is attributable.
-            ensure_soft_delete_schema()
-            conn.execute(
+            # Same audit table the CLI soft deletes use (wp_common), so every
+            # reversible-or-auditable write in the repo lands in one place.
+            import wp_common
+            wp_common.ensure_soft_delete_schema(conn)
+            c.execute(
                 "INSERT INTO deletions (entity, row_id, job_id, snapshot, reason, actor) "
                 "VALUES (?,?,?,?,?,?)",
                 ("job_billed_correction", job_id, job_id,
                  json.dumps({"before": {k: current[k] for k in changing},
                              "after": {k: changing[k][1] for k in changing}}),
                  reason or "unspecified correction", "cli"))
+        # Preserve original end_date; only update time/cost if provided
         c.execute("""UPDATE jobs SET
                     time_in_minutes=COALESCE(?, time_in_minutes),
                     total_parts_cost=COALESCE(?, total_parts_cost),
@@ -1425,11 +1566,6 @@ def recent_jobs(limit=10):
     return jobs
 
 def job_details(job_id):
-    # Self-heal before reading: the soft-delete column and the `deletions` table
-    # arrived after most databases were created, and the read below filters on
-    # the column. Without this, `job-details` raises OperationalError on the
-    # shipped seed DB and on any install older than this change.
-    ensure_soft_delete_schema()
     conn = get_connection()
     c = conn.cursor()
     c.execute("SELECT * FROM jobs WHERE id=?", (job_id,))
@@ -1439,9 +1575,15 @@ def job_details(job_id):
         return None
     c.execute("SELECT * FROM vehicles WHERE id=?", (job["vehicle_id"],))
     vehicle = c.fetchone()
-    # Soft-deleted parts are excluded here. A soft delete that nothing filters is
-    # not a delete — it is a flag nobody reads.
-    c.execute("SELECT * FROM job_parts WHERE job_id=? AND deleted_at IS NULL", (job_id,))
+    # A soft-deleted part stays in the table — that is what makes the delete
+    # reversible — but it must not appear on the job. Guarded on the column list
+    # because older copies of this database predate deleted_at, and an unguarded
+    # filter raises OperationalError against them.
+    part_cols = {r[1] for r in c.execute("PRAGMA table_info(job_parts)")}
+    parts_sql = ("SELECT * FROM job_parts WHERE job_id=? AND deleted_at IS NULL"
+                 if "deleted_at" in part_cols else
+                 "SELECT * FROM job_parts WHERE job_id=?")
+    c.execute(parts_sql, (job_id,))
     parts = c.fetchall()
     c.execute("SELECT * FROM procedures WHERE job_id=? ORDER BY step_number", (job_id,))
     steps = c.fetchall()
@@ -1672,19 +1814,35 @@ def enrich_vehicle_from_vin(vehicle_id, vin, refresh=False):
         return {}
 
     mapping = {
-        "engine_size":         result.get("engine_size"),
+        # canonical "6.4L V8", not NHTSA's "6.4 V-Shaped Gasoline": the spec tables
+        # and the AMSOIL slug both key on the canonical form.
+        "engine_size":         canonical_engine(result.get("engine_size"),
+                                                result.get("engine_cylinders")),
         "trim":                result.get("trim"),
         "drive_type":          result.get("drive_type"),
         "body_class":          result.get("body_class"),
         "transmission":        result.get("transmission"),
-        "engine_code":         result.get("engine_model"),
+        # NHTSA engine_model can be "LUV: MFI, Variable Valve Timing, ..." - the
+        # code is the part before the colon.
+        "engine_code":         (str(result.get("engine_model")).split(":")[0].strip()[:12]
+                                if result.get("engine_model") else None),
         "engine_displacement": result.get("displacement_l"),
         "engine_cylinders":    result.get("engine_cylinders"),
     }
+    digit = vin_engine_digit(vin, row["make"])
+    if digit:
+        mapping["engine_vin_digit"] = digit
+        if not mapping.get("engine_code"):
+            # FCA/Ford/GM/Hyundai/Kia/Mitsubishi: VIN 8 IS the engine code the
+            # AMSOIL page brackets ("Engine Code [J]"). Provenance is recorded.
+            mapping["engine_code"] = digit
+            mapping["engine_code_status"] = "vin_digit"
     filled = {}
     for col, val in mapping.items():
         if val and col in row.keys() and not str(row[col] or "").strip():
             filled[col] = val
+    if "engine_code" not in filled:
+        filled.pop("engine_code_status", None)
 
     if filled:
         sets = ", ".join(f"{k}=?" for k in filled)
@@ -1693,10 +1851,12 @@ def enrich_vehicle_from_vin(vehicle_id, vin, refresh=False):
 
         # Keep the composed identity string readable without a lookup table.
         cur = c.execute(
-            "SELECT engine_code, engine_displacement, engine_cylinders FROM vehicles WHERE id=?",
+            "SELECT engine_code, engine_size, engine_displacement, engine_cylinders FROM vehicles WHERE id=?",
             (vehicle_id,)).fetchone()
-        ident = " ".join(p for p in (cur["engine_code"], cur["engine_displacement"],
-                                     cur["engine_cylinders"]) if p)
+        # Same shape as the backfilled rows: "J 6.4L V8"
+        ident = " ".join(p for p in (cur["engine_code"],
+                                     canonical_engine(cur["engine_size"], cur["engine_cylinders"])
+                                     or cur["engine_displacement"]) if p)
         if ident:
             c.execute("UPDATE vehicles SET engine_identity=? WHERE id=?", (ident, vehicle_id))
         conn.commit()
@@ -1738,6 +1898,7 @@ def _find_or_create_vehicle(vin=None, year=None, make=None, model=None,
     If not found, create it and return (vehicle_id, "created").
     This is the safe entry point for all vehicle recording — never fails on duplicates.
     """
+    make = normalize_make(make)
     # Try VIN lookup first (most precise)
     if vin:
         existing = find_vehicle_by_vin(vin)
@@ -1763,13 +1924,28 @@ def _find_or_create_vehicle(vin=None, year=None, make=None, model=None,
     # merely untidy; a wrong fusion is permanent.
     if year and make and model:
         conn2 = get_connection()
+        # The shipped seed is this repo's own export output: the customers
+        # table is dropped wholesale with the rest of the PII, so a database
+        # can legitimately have vehicles.customer_id links and NO customers
+        # table. With no customers table there are no customer signals to
+        # match on — degrade to plate-only matching instead of crashing
+        # vehicle intake, the one path that must never die.
+        has_customers = conn2.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='customers'"
+        ).fetchone()
         vinless = []
         for m in find_vehicle(year, make, model):
-            own = conn2.execute(
-                """SELECT v.id AS id, v.vin AS vin, v.plate AS plate,
-                          c.name AS customer_name, c.phone AS customer_phone
-                   FROM vehicles v LEFT JOIN customers c ON c.id = v.customer_id
-                   WHERE v.id=?""", (m["id"],)).fetchone()
+            if has_customers:
+                own = conn2.execute(
+                    """SELECT v.id AS id, v.vin AS vin, v.plate AS plate,
+                              c.name AS customer_name, c.phone AS customer_phone
+                       FROM vehicles v LEFT JOIN customers c ON c.id = v.customer_id
+                       WHERE v.id=?""", (m["id"],)).fetchone()
+            else:
+                own = conn2.execute(
+                    """SELECT v.id AS id, v.vin AS vin, v.plate AS plate,
+                              NULL AS customer_name, NULL AS customer_phone
+                       FROM vehicles v WHERE v.id=?""", (m["id"],)).fetchone()
             if own and not (own["vin"] or "").strip():
                 vinless.append(own)
         conn2.close()
@@ -1846,6 +2022,7 @@ def add_labor_time(service, hours, category=None, notes=None, make=None, model=N
     generation is the platform/generation code (GMT400, MK1, T32 ...); scoped rows use it
     so a year overlap between two generations does not quote the wrong time."""
     ensure_generation_columns()
+    make = normalize_make(make)
     conn = get_connection()
     c = conn.cursor()
     c.execute("""INSERT INTO labor_times (service, category, hours, notes, make, model, year_start, year_end, generation)
@@ -1962,9 +2139,9 @@ def daily_stats():
     c = conn.cursor()
     c.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('open', 'active')")
     active = c.fetchone()[0]
-    c.execute("SELECT COUNT(*) FROM job_time_entries WHERE date(created_at)=date('now', 'localtime')")
+    c.execute("SELECT COUNT(*) FROM job_time_entries WHERE date(start_time)=date('now', 'localtime')")
     time_entries = c.fetchone()[0]
-    c.execute("SELECT COALESCE(SUM(duration_minutes), 0) FROM job_time_entries WHERE date(created_at)=date('now', 'localtime')")
+    c.execute("SELECT COALESCE(SUM(duration_minutes), 0) FROM job_time_entries WHERE date(start_time)=date('now', 'localtime')")
     total_minutes = c.fetchone()[0]
     conn.close()
     return {"active_jobs": active, "time_entries": time_entries, "total_minutes": total_minutes, "total_hours": round(total_minutes / 60, 1)}
@@ -2395,6 +2572,8 @@ def set_vehicle_fields(vehicle_id, **fields):
         raise ValueError(f"cannot set: {', '.join(bad)}")
     if not fields:
         return 0
+    if "make" in fields:
+        fields["make"] = normalize_make(fields["make"])
     conn = get_connection()
     c = conn.cursor()
     sets = ", ".join(f"{k}=?" for k in fields)
@@ -2468,23 +2647,47 @@ def propose_vin_upgrade(vin=None, year=None, make=None, model=None, engine=None,
     if model:
         where.append("UPPER(v.model)=?"); args.append(model.upper())
 
-    rows = [dict(r) for r in c.execute(
-        f"""SELECT v.id, v.year, v.make, v.model, v.trim, v.engine_size, v.engine_code,
-                   v.plate, v.plate_state, v.customer_id,
-                   cst.name AS customer_name, cst.phone AS customer_phone
-            FROM vehicles v LEFT JOIN customers cst ON cst.id = v.customer_id
-            WHERE {' AND '.join(where)} ORDER BY v.id DESC""", args)]
+    # Same missing-customers tolerance as _find_or_create_vehicle: the shipped
+    # seed has no customers table, and with no customer rows to join there are
+    # no customer signals — the proposal simply scores without them.
+    has_customers = c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='customers'"
+    ).fetchone()
+
+    if has_customers:
+        rows = [dict(r) for r in c.execute(
+            f"""SELECT v.id, v.year, v.make, v.model, v.trim, v.engine_size, v.engine_code,
+                       v.plate, v.plate_state, v.customer_id,
+                       cst.name AS customer_name, cst.phone AS customer_phone
+                FROM vehicles v LEFT JOIN customers cst ON cst.id = v.customer_id
+                WHERE {' AND '.join(where)} ORDER BY v.id DESC""", args)]
+    else:
+        rows = [dict(r) for r in c.execute(
+            f"""SELECT v.id, v.year, v.make, v.model, v.trim, v.engine_size, v.engine_code,
+                       v.plate, v.plate_state, v.customer_id,
+                       NULL AS customer_name, NULL AS customer_phone
+                FROM vehicles v
+                WHERE {' AND '.join(where)} ORDER BY v.id DESC""", args)]
 
     plate_rows = []
     if p:
-        plate_rows = [dict(r) for r in c.execute(
-            """SELECT ph.vehicle_id, ph.plate, ph.state, ph.observed_on,
-                      v.customer_id, v.year, v.make, v.model, v.vin,
-                      cst.name AS customer_name, cst.phone AS customer_phone
-               FROM plate_history ph
-               LEFT JOIN vehicles v ON v.id = ph.vehicle_id
-               LEFT JOIN customers cst ON cst.id = v.customer_id
-               WHERE ph.plate=?""", (p,))]
+        if has_customers:
+            plate_rows = [dict(r) for r in c.execute(
+                """SELECT ph.vehicle_id, ph.plate, ph.state, ph.observed_on,
+                          v.customer_id, v.year, v.make, v.model, v.vin,
+                          cst.name AS customer_name, cst.phone AS customer_phone
+                   FROM plate_history ph
+                   LEFT JOIN vehicles v ON v.id = ph.vehicle_id
+                   LEFT JOIN customers cst ON cst.id = v.customer_id
+                   WHERE ph.plate=?""", (p,))]
+        else:
+            plate_rows = [dict(r) for r in c.execute(
+                """SELECT ph.vehicle_id, ph.plate, ph.state, ph.observed_on,
+                          v.customer_id, v.year, v.make, v.model, v.vin,
+                          NULL AS customer_name, NULL AS customer_phone
+                   FROM plate_history ph
+                   LEFT JOIN vehicles v ON v.id = ph.vehicle_id
+                   WHERE ph.plate=?""", (p,))]
     conn.close()
 
     scored = []
@@ -2823,211 +3026,6 @@ def fill_spec_fields(year, make, model, engine_size=None, fields=None,
 
 
 
-# ---------------------------------------------------------------------------
-# Safe job references — never guess which identifier was meant
-# ---------------------------------------------------------------------------
-# jobs.id and jobs.job_number are two DIFFERENT sequences that overlap: database
-# id 258 is job_number 256. Both are integers. The reports print `job_number`
-# as "job", while every write command takes an id — so a bare integer read off a
-# report is ambiguous by construction. On 2026-11-11 a bare `258` was silently
-# resolved as an id and a part row plus a repair note landed on another car's
-# closed repair order.
-#
-# Accepted forms:
-#   #258    -> job_number 258   (what `weekly` / `recent-jobs` print as "job")
-#   id:258  -> database id 258
-#   258     -> accepted ONLY when both readings resolve to the same row
-def resolve_job_ref(ref):
-    """Resolve a job reference without guessing. Returns (row, error)."""
-    raw = str(ref).strip()
-    conn = get_connection()
-    try:
-        num = oid = None
-
-        if raw.lower().startswith("id:"):
-            oid = raw[3:].strip()
-            if not oid.isdigit():
-                return None, "'id:%s' needs an integer" % oid
-        elif raw.startswith("#"):
-            num = raw[1:].strip()
-            if not num:
-                return None, "'#' needs a job number, e.g. #258"
-        elif raw.isdigit():
-            num = oid = raw          # ambiguous until proved otherwise
-        else:
-            return None, ("'%s' is not a job reference. Use #<job_number> "
-                          "(what the reports print) or id:<integer>." % raw)
-
-        def lookup(where, val):
-            r = conn.execute("SELECT id FROM jobs WHERE %s=?" % where, (val,)).fetchone()
-            return r["id"] if r else None
-
-        by_num = lookup("job_number", num) if num is not None else None
-        by_id  = lookup("id", int(oid)) if oid is not None else None
-
-        if num is not None and oid is not None:
-            if by_num is None and by_id is None:
-                return None, "no job matches %s, as an id or as a job number" % raw
-            if by_num is not None and by_id is not None and by_num != by_id:
-                other = conn.execute("SELECT job_number FROM jobs WHERE id=?",
-                                     (by_id,)).fetchone()
-                return None, (
-                    "AMBIGUOUS REFERENCE '%s': as a job number it is #%s (database id %s), "
-                    "but as a database id it is job #%s (id %s). "
-                    "Say '#%s' for job number %s, or 'id:%s' for the other."
-                    % (raw, raw, by_num,
-                       other["job_number"] if other else "?", by_id,
-                       raw, raw, raw))
-            target = by_num if by_num is not None else by_id
-        elif num is not None:
-            if by_num is None:
-                return None, "no job with job_number %s" % num
-            target = by_num
-        else:
-            if by_id is None:
-                return None, "no job with id %s" % oid
-            target = by_id
-
-        return conn.execute("SELECT * FROM jobs WHERE id=?", (target,)).fetchone(), None
-    finally:
-        conn.close()
-
-
-# Commands whose second argument is a JOB reference. Resolving them in ONE place
-# means no branch can take a bare integer at face value.
-JOB_REF_COMMANDS = {
-    "part", "part-add", "procedure", "complete", "book",
-    "job-details", "payment-set", "note", "clock",
-}
-
-
-def ensure_soft_delete_schema():
-    """
-    Make an existing database support soft delete.
-
-    `init_db` uses CREATE TABLE IF NOT EXISTS, so a database created before this
-    column existed does not gain it from a re-init — add it here instead, on
-    demand and idempotently. Fresh databases get it from the CREATE TABLE.
-    """
-    conn = get_connection()
-    try:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS deletions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                entity TEXT NOT NULL,
-                row_id INTEGER NOT NULL,
-                job_id INTEGER,
-                snapshot TEXT NOT NULL,
-                reason TEXT,
-                actor TEXT,
-                restored_at TEXT,
-                created_at TEXT DEFAULT (datetime('now', 'localtime'))
-            )""")
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(job_parts)").fetchall()}
-        # `cols` is empty on a database that has not run init_db yet — ALTERing a
-        # table that does not exist raises, which would break `init` itself.
-        if cols and "deleted_at" not in cols:
-            conn.execute("ALTER TABLE job_parts ADD COLUMN deleted_at TEXT")
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def soft_delete_job_part(part_id, reason, actor=None, dry_run=False):
-    """
-    Remove a part row from a job — recoverably.
-
-    The row is timestamped, never destroyed, and the whole row is written to
-    `deletions` first so `undelete` can put it back. A physical DELETE is
-    deliberately not offered: something that can freely destroy rows in the shop
-    database can lose a repair record with no way back, which is the opposite of
-    the problem this whole change exists to solve.
-
-    A reason is required. It is not bureaucracy — it is what makes an agent
-    state its intent before writing, and what makes the audit trail readable a
-    month later.
-    """
-    if not reason or not str(reason).strip():
-        return None, "a reason is required — say why the row is being removed"
-
-    conn = get_connection()
-    try:
-        row = conn.execute("SELECT * FROM job_parts WHERE id=?", (part_id,)).fetchone()
-        if row is None:
-            return None, "no job_parts row with id %s" % part_id
-        if row["deleted_at"]:
-            return None, "part %s is already deleted (at %s)" % (part_id, row["deleted_at"])
-
-        job = conn.execute("SELECT job_number, description FROM jobs WHERE id=?",
-                           (row["job_id"],)).fetchone()
-        belongs_to = dict(job) if job else None
-
-        if dry_run:
-            return {
-                "dry_run": True,
-                "would_delete": {"entity": "job_parts", "row_id": part_id,
-                                 "job_id": row["job_id"],
-                                 "part_name": row["part_name"],
-                                 "part_number": row["part_number"]},
-                "belongs_to": belongs_to,
-                "reason": reason,
-                "note": "Nothing changed. Re-run without --dry-run to apply.",
-            }, None
-
-        cur = conn.execute(
-            "INSERT INTO deletions (entity, row_id, job_id, snapshot, reason, actor) "
-            "VALUES (?,?,?,?,?,?)",
-            ("job_parts", part_id, row["job_id"], json.dumps(dict(row)), reason, actor))
-        deletion_id = cur.lastrowid
-        conn.execute(
-            "UPDATE job_parts SET deleted_at=datetime('now','localtime') WHERE id=?",
-            (part_id,))
-        conn.commit()
-        return {
-            "deleted": {"entity": "job_parts", "row_id": part_id,
-                        "job_id": row["job_id"], "part_name": row["part_name"],
-                        "part_number": row["part_number"]},
-            "belongs_to": belongs_to,
-            "deletion_id": deletion_id,
-            "reason": reason,
-            "restore_with": "vehicle_db.py undelete %s" % deletion_id,
-        }, None
-    finally:
-        conn.close()
-
-
-def undelete(deletion_id):
-    """Restore a soft-deleted row from its audit snapshot."""
-    conn = get_connection()
-    try:
-        d = conn.execute("SELECT * FROM deletions WHERE id=?", (deletion_id,)).fetchone()
-        if d is None:
-            return None, "no deletion with id %s" % deletion_id
-        if d["restored_at"]:
-            return None, "deletion %s was already restored at %s" % (deletion_id, d["restored_at"])
-        if d["entity"] != "job_parts":
-            return None, "entity '%s' cannot be restored yet" % d["entity"]
-
-        row = conn.execute("SELECT * FROM job_parts WHERE id=?", (d["row_id"],)).fetchone()
-        if row is None:
-            return None, ("deletion %s records row %s, but that row is gone — "
-                          "it was physically removed after the soft delete"
-                          % (deletion_id, d["row_id"]))
-
-        conn.execute("UPDATE job_parts SET deleted_at=NULL WHERE id=?", (d["row_id"],))
-        conn.execute("UPDATE deletions SET restored_at=datetime('now','localtime') WHERE id=?",
-                     (deletion_id,))
-        conn.commit()
-        return {
-            "restored": {"entity": "job_parts", "row_id": d["row_id"],
-                         "job_id": row["job_id"], "part_name": row["part_name"],
-                         "part_number": row["part_number"]},
-            "deletion_id": deletion_id,
-        }, None
-    finally:
-        conn.close()
-
-
 def main():
     import json
     if len(sys.argv) < 2:
@@ -3036,19 +3034,11 @@ def main():
 
     command = sys.argv[1]
 
-    # Resolve job references ONCE, here, before any branch can act on a bare
-    # integer. sys.argv[2] is rewritten to the canonical database id, so every
-    # existing `int(sys.argv[2])` below keeps working unchanged — and a bare
-    # integer that could mean two different jobs is refused before any write.
-    if command in JOB_REF_COMMANDS and len(sys.argv) > 2:
-        _job_row, _job_err = resolve_job_ref(sys.argv[2])
-        if _job_err:
-            print(json.dumps({"error": _job_err}))
-            sys.exit(1)
-        if _job_row is None:
-            print(json.dumps({"error": "could not resolve job reference '%s'" % sys.argv[2]}))
-            sys.exit(1)
-        sys.argv[2] = str(_job_row["id"])
+    import wp_cli
+    if wp_cli.handles(command):
+        sys.modules.setdefault("vehicle_db", sys.modules[__name__])
+        wp_cli.run(command, sys.argv[2:])
+        return
 
     if command == "init":
         print(json.dumps({"result": init_db()}))
@@ -3088,13 +3078,22 @@ def main():
         else:
             r = spec_candidates(yr, mk, md, eng, trim)
             n = (1 if r["base"] else 0) + len(r["transmissions"])
+            if r.get("ambiguous_engines"):
+                print(json.dumps({
+                    "found": False, "mode": "ambiguous_engine",
+                    "configuration": {"year": yr, "make": mk, "model": md, "trim": trim},
+                    "engines_on_file": r["ambiguous_engines"],
+                    "hint": "more than one engine on file for this year/make/model - "
+                            "rerun with the engine (e.g. 6.4) from the vehicle record"}))
+                sys.exit(0)
             print(json.dumps({
                 "found": bool(n),
                 "mode": "base+transmissions",
                 "configuration": {"year": yr, "make": mk, "model": md,
                                   "trim": trim, "engine_size": eng},
                 "base": ({k: v for k, v in r["base"].items()
-                          if k in ("id", "oil_capacity_quarts", "oil_viscosity",
+                          if k in ("id", "engine_size", "engine_code", "trim",
+                                   "oil_capacity_quarts", "oil_viscosity",
                                    "oil_filter_part", "drain_plug_torque_ft_lb",
                                    "coolant_type", "spark_plug_gap", "confidence",
                                    "verified_on_vehicle")}
@@ -3194,7 +3193,8 @@ def main():
         from filter_extract import extract_filters
         f, flat = extract_filters(text)
         print(json.dumps({"filters_json": json.dumps(f, sort_keys=True) if f else None,
-                          "oil_filter_oem": flat}))
+                          "oil_filter_part": flat,
+                          "note": "aftermarket filter from the vendor page - store as oil_filter_part, never oil_filter_oem"}))
 
     elif command == "diff-extract":
         # diff-extract <file|->   parse differential + transfer case specs out of
@@ -3434,9 +3434,12 @@ def main():
 
     elif command == "job":
         if len(sys.argv) < 4:
-            print(json.dumps({"error": "Usage: vehicle_db.py job <vehicle_id> <description> [--booked <hours>]"}))
+            print(json.dumps({"error": "Usage: vehicle_db.py job <vehicle_id> <description> [--booked <hours>] [--new-ticket]"}))
             sys.exit(1)
         args = sys.argv[2:]
+        new_ticket = "--new-ticket" in args
+        if new_ticket:
+            args.remove("--new-ticket")
         booked_hours = None
         if "--booked" in args:
             i = args.index("--booked")
@@ -3449,7 +3452,8 @@ def main():
         vid = int(args[0])
         desc = " ".join(args[1:])
         jid = add_job(vid, desc,
-                      booked_minutes=None if booked_hours is None else round(booked_hours * 60, 1))
+                      booked_minutes=None if booked_hours is None else round(booked_hours * 60, 1),
+                      new_ticket=new_ticket)
         # Fetch the human-facing job_number so bots report the right identifier
         conn = get_connection()
         row = conn.execute(
@@ -3460,47 +3464,8 @@ def main():
             "description": desc,
             "booked_minutes": row["booked_minutes"],
             "booked_hours": round(row["booked_minutes"] / 60, 2) if row["booked_minutes"] else None,
+            "ticket": __import__("wp_tickets").summary_for_job(jid),
         }))
-
-    elif command == "book":
-        # book <job_id> <hours>  — set/override the quoted time the customer pays
-        if len(sys.argv) < 4:
-            print(json.dumps({"error": "Usage: vehicle_db.py book <job_id> <hours>"}))
-            sys.exit(1)
-        ensure_booked_column()
-        jid = int(sys.argv[2])
-        hrs = float(sys.argv[3])
-        conn = get_connection()
-        cur = conn.execute("UPDATE jobs SET booked_minutes=? WHERE id=?", (round(hrs * 60, 1), jid))
-        changed = cur.rowcount
-        conn.commit()
-        row = conn.execute("SELECT job_number, booked_minutes FROM jobs WHERE id=?", (jid,)).fetchone()
-        conn.close()
-        if not changed or row is None:
-            print(json.dumps({"error": f"Job {jid} not found"}))
-            sys.exit(1)
-        print(json.dumps({"job_id": jid, "job_number": row["job_number"],
-                          "booked_minutes": row["booked_minutes"],
-                          "booked_hours": round(row["booked_minutes"] / 60, 2)}))
-
-    elif command == "job-details":
-        jid = int(sys.argv[2]) if len(sys.argv) > 2 else None
-        if not jid:
-            print(json.dumps({"error": "Usage: vehicle_db.py job-details <job_id>"}))
-            sys.exit(1)
-        details = job_details(jid)
-        if details:
-            # sqlite3.Row not json-serializable, convert to dicts
-            out = {
-                "job": dict(details["job"]),
-                "vehicle": dict(details["vehicle"]),
-                "parts": [dict(p) for p in details["parts"]],
-                "procedures": [dict(p) for p in details["procedures"]],
-                "time_entries": [dict(p) for p in details["time_entries"]]
-            }
-            print(json.dumps(out, indent=2))
-        else:
-            print(json.dumps({"error": "Job not found"}))
 
     elif command == "active-jobs":
         jobs = active_jobs()
@@ -3510,24 +3475,6 @@ def main():
         jobs = recent_jobs()
         print(json.dumps([dict(j) for j in jobs], indent=2))
 
-    elif command == "part":
-        if len(sys.argv) < 4:
-            print(json.dumps({"error": "Usage: vehicle_db.py part <job_id> <part_name>"}))
-            sys.exit(1)
-        jid = int(sys.argv[2])
-        pname = " ".join(sys.argv[3:])
-        pid = add_job_part(jid, pname)
-        print(json.dumps({"part_id": pid, "job_id": jid, "part_name": pname}))
-
-    elif command == "procedure":
-        if len(sys.argv) < 4:
-            print(json.dumps({"error": "Usage: vehicle_db.py procedure <job_id> <description>"}))
-            sys.exit(1)
-        jid = int(sys.argv[2])
-        desc = " ".join(sys.argv[3:])
-        pid = add_procedure(jid, description=desc)
-        print(json.dumps({"procedure_id": pid, "job_id": jid}))
-
     elif command == "inventory":
         if len(sys.argv) < 3:
             print(json.dumps({"error": "Usage: vehicle_db.py inventory <part_name>"}))
@@ -3535,53 +3482,6 @@ def main():
         iname = " ".join(sys.argv[2:])
         iid = add_inventory(iname)
         print(json.dumps({"inventory_id": iid, "part_name": iname}))
-
-    elif command == "complete":
-        # complete <job_ref> [time_in_minutes] [--correct --reason "why"]
-        args = sys.argv[2:]
-        if not args:
-            print(json.dumps({"error":
-                "Usage: vehicle_db.py complete <job_ref> [time_in_minutes] "
-                "[--correct --reason \"why\"]"}))
-            sys.exit(1)
-        correct = "--correct" in args
-        args = [a for a in args if a != "--correct"]
-        reason = None
-        if "--reason" in args:
-            _i = args.index("--reason")
-            reason = " ".join(args[_i + 1:]).strip() or None
-            args = args[:_i]
-        jid = int(args[0])
-        mins = float(args[1]) if len(args) > 1 else None
-        result = complete_job(jid, time_in_minutes=mins, correct=correct, reason=reason)
-        if result == 0:
-            print(json.dumps({"error": f"Job {jid} not found"}))
-        elif result == 3:
-            conn = get_connection()
-            recorded = conn.execute(
-                "SELECT time_in_minutes FROM jobs WHERE id=?", (jid,)).fetchone()
-            conn.close()
-            print(json.dumps({
-                "error": (
-                    "Job %s is already complete, with %s minutes recorded. Billed time "
-                    "does not move on a second complete call — it feeds pay and the "
-                    "weekly report. If this is a deliberate correction, re-run with "
-                    "--correct --reason \"why\"."
-                    % (jid, recorded["time_in_minutes"] if recorded else "?")),
-                "recorded_minutes": recorded["time_in_minutes"] if recorded else None,
-            }))
-            sys.exit(1)
-        elif result == 2:
-            print(json.dumps({
-                "completed": jid,
-                "time_in_minutes": mins,
-                "corrected": correct,
-                "note": ("Job was already complete. end_date preserved. "
-                         + ("Billed values corrected and recorded in `deletions`."
-                            if correct else "No billed value changed.")),
-            }))
-        else:
-            print(json.dumps({"completed": jid, "time_in_minutes": mins}))
 
     elif command == "stats":
         stats = daily_stats()
@@ -3648,73 +3548,6 @@ def main():
         hours = float(sys.argv[4])
         update_labor_time(labor_id, service=service, hours=hours)
         print(json.dumps({"updated": labor_id, "service": service, "hours": hours}))
-
-    elif command == "delete":
-        # delete part <part_id> --reason "..." [--dry-run]
-        #
-        # Soft delete ONLY. There is deliberately no physical-delete flag: a
-        # guardrail that can be turned off with a flag is not a guardrail. The
-        # row is timestamped and its snapshot recorded, so `undelete` reverses it.
-        args = sys.argv[2:]
-        if not args:
-            print(json.dumps({"error": "Usage: vehicle_db.py delete part <part_id> "
-                                       "--reason \"why\" [--dry-run]"}))
-            sys.exit(1)
-        entity = args[0]
-        rest = args[1:]
-        dry_run = "--dry-run" in rest
-        rest = [a for a in rest if a != "--dry-run"]
-        reason = None
-        if "--reason" in rest:
-            _i = rest.index("--reason")
-            reason = " ".join(rest[_i + 1:]).strip() or None
-            rest = rest[:_i]
-
-        if entity != "part":
-            print(json.dumps({"error":
-                "only 'delete part' is supported (got '%s'). Deleting a JOB is refused "
-                "outright: the schema cascades ON DELETE from jobs to job_parts and "
-                "procedures, so one job delete silently destroys every part and step "
-                "recorded against it." % entity}))
-            sys.exit(1)
-        if not rest or not rest[0].isdigit():
-            print(json.dumps({"error":
-                "delete part needs a numeric job_parts id (not a job reference). "
-                "Use job-details to list a job's part ids first."}))
-            sys.exit(1)
-
-        ensure_soft_delete_schema()
-        out, err = soft_delete_job_part(int(rest[0]), reason, actor="cli", dry_run=dry_run)
-        if err:
-            print(json.dumps({"error": err}))
-            sys.exit(1)
-        print(json.dumps(out, indent=2))
-
-    elif command == "undelete":
-        # undelete <deletion_id>  — restore a soft-deleted row
-        if len(sys.argv) < 3:
-            print(json.dumps({"error": "Usage: vehicle_db.py undelete <deletion_id>"}))
-            sys.exit(1)
-        ensure_soft_delete_schema()
-        out, err = undelete(int(sys.argv[2]))
-        if err:
-            print(json.dumps({"error": err}))
-            sys.exit(1)
-        print(json.dumps(out, indent=2))
-
-    elif command == "deletions":
-        # deletions [limit] — the audit trail of soft deletes
-        ensure_soft_delete_schema()
-        limit = int(sys.argv[2]) if len(sys.argv) > 2 else 20
-        conn = get_connection()
-        try:
-            rows = conn.execute(
-                "SELECT id, entity, row_id, job_id, reason, actor, "
-                "       created_at, restored_at FROM deletions "
-                "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        finally:
-            conn.close()
-        print(json.dumps([dict(r) for r in rows], indent=2))
 
     elif command == "labor-delete":
         # labor-delete <id> [id ...]
@@ -4079,7 +3912,11 @@ def main():
         print(json.dumps(out, default=str))
 
     else:
-        print(json.dumps({"error": f"Unknown command: {command}"}))
+        # Unknown command: exit 1, in line with every other usage error. This
+        # used to exit 2, a third exit code no caller branched on — the skills
+        # treat non-zero as "refused" and read the JSON error, so one refusal
+        # code is the whole contract.
+        print(json.dumps({"error": f"Unknown command: {command}", "hint": "run `vehicle_db.py help` for the command list"}))
         sys.exit(1)
 
 if __name__ == "__main__":

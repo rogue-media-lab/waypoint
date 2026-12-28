@@ -119,9 +119,11 @@ def test_readme_documents_every_command():
 
 @pytest.mark.xfail(
     strict=True,
-    reason="a fresh `init` creates 17 tables, not the documented 28 (+sqlite_sequence); "
-    "the rest arrive from ensure_* migrations, so a fresh install is not the "
-    "documented shape until every helper has run",
+    reason="a fresh `init` creates 18 tables (17 core + sqlite_sequence; `deletions` "
+           "is core since the closed-job correction path needs it), not the "
+           "documented 28 (+sqlite_sequence); the rest arrive from ensure_* "
+           "migrations, so a fresh install is not the documented shape until "
+           "every helper has run",
 )
 def test_fresh_init_matches_documented_table_count(module, blank_db):
     import sqlite3

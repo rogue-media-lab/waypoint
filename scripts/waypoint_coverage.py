@@ -15,7 +15,8 @@ import os
 import sqlite3
 import sys
 
-DB = os.path.expanduser("~/.hermes/data/vehicle_data.db")
+from wp_paths import DB_PATH as _WP_DB
+DB = str(_WP_DB)
 
 FIELDS = [
     ("oil_viscosity", "oil viscosity"),

@@ -38,14 +38,15 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 
-sys.path.insert(0, os.path.expanduser("~/.hermes/scripts"))
-# NOTE: canonicalize_specs lives in ~/.hermes/scripts/ (permanent).
-# It was previously imported from the scratch dir, which is pruned after
-# 24h idle — that silently broke this module.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# canonicalize_specs lives beside this file in the waypoint profile's scripts/.
+# (It was once imported from a scratch dir, which is pruned after 24 h idle.)
 import vehicle_db as V            # noqa: E402
+import amsoil_resolve as R        # noqa: E402
 from canonicalize_specs import canonical_spec  # noqa: E402
 
-DB = os.path.expanduser("~/.hermes/data/vehicle_data.db")
+from wp_paths import DB_PATH as _WP_DB
+DB = str(_WP_DB)
 BASE = "https://www.amsoil.com/lookup/auto-and-light-truck"
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/131.0.0.0 Safari/537.36")
@@ -240,7 +241,9 @@ def parse(cfg, body):
     if filters:
         d["filters_json"] = json.dumps(filters, sort_keys=True)
         if flat_filter:
-            d["oil_filter_oem"] = flat_filter
+            # AMSOIL lists AFTERMARKET filters (WIX / AMSOIL). Writing them into
+            # oil_filter_oem made a WIX number read back as the OEM part.
+            d["oil_filter_part"] = flat_filter
 
     if not any(k in d for k in ("oil_viscosity", "oil_capacity_quarts", "drain_plug_torque_ft_lb")) \
             and not trans and not filters:
@@ -253,9 +256,11 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--delay", type=float, default=1.2)
-    ap.add_argument("--log", default=os.path.expanduser(
-        "~/.hermes/profiles/sage/cache/scratch/batch_specs_log.json"))
+    ap.add_argument("--log", default=os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "cache", "amsoil", "batch_specs_log.json"))
     args = ap.parse_args()
+    os.makedirs(os.path.dirname(args.log), exist_ok=True)
 
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
@@ -283,14 +288,46 @@ def main():
     results = []
     ok = refused = failed = 0
     for n, j in enumerate(jobs, 1):
-        cfg = f"{j['year']} {j['make']} {j['model']} {j['engine_size'] or ''}".strip()
-        eng = slug_engine(j["engine_size"])
+        # NHTSA "6.4 V-Shaped Gasoline" -> "6.4L V8": the slug regex and the spec
+        # key both need the canonical form. Raw NHTSA strings are why every vehicle
+        # queued after 2026-11-03 would have come back "no slug".
+        eng_c = V.canonical_engine(j["engine_size"])
+        cfg = f"{j['year']} {j['make']} {j['model']} {eng_c or ''}".strip()
+        digit = None
+        if j["vehicle_id"]:
+            vr = c.execute("SELECT vin, make, engine_vin_digit, engine_size, engine_cylinders "
+                           "FROM vehicles WHERE id=?", (j["vehicle_id"],)).fetchone()
+            if vr:
+                digit = vr["engine_vin_digit"] or V.vin_engine_digit(vr["vin"], vr["make"])
+                # the vehicle record carries the cylinder count the queue row may lack
+                if vr["engine_size"] and V.engine_disp(vr["engine_size"]) == V.engine_disp(eng_c):
+                    eng_c = V.canonical_engine(vr["engine_size"], vr["engine_cylinders"])
+                    cfg = f"{j['year']} {j['make']} {j['model']} {eng_c}"
+        digit = digit or V.vin_engine_digit(j["vin"], j["make"])
+        eng = slug_engine(eng_c)
         if not eng:
             V.update_spec_job(j["id"], "needs_review", error="no engine size -> no slug")
             refused += 1
             results.append({"job": j["id"], "cfg": cfg, "status": "no_slug"})
             continue
-        url = f"{BASE}/{j['year']}/{str(j['make']).lower()}/{str(j['model']).lower().replace(' ', '-')}/{eng}"
+        # Resolve the real AMSOIL model/engine names (RAM "2500" is "2500 PICKUP";
+        # the engine slug carries the engine code). Slug-guessing is the fallback.
+        url = None
+        try:
+            rs = R.resolve(j["year"], j["make"], j["model"], eng_c, vin_digit=digit)
+        except Exception as e:
+            rs = {"status": f"error: {e}"}
+        if str(rs.get("status", "")).startswith("ambiguous"):
+            V.update_spec_job(j["id"], "needs_review",
+                              error=f"{rs['status']}: {rs.get('engine_candidates')} - need VIN engine digit")
+            refused += 1
+            results.append({"job": j["id"], "cfg": cfg, "status": "ambiguous_engine",
+                            "candidates": rs.get("engine_candidates")})
+            continue
+        if rs.get("url") and rs.get("engine"):
+            url = rs["url"]
+        if not url:
+            url = f"{BASE}/{j['year']}/{str(j['make']).lower()}/{str(j['model']).lower().replace(' ', '-')}/{eng}"
         try:
             body = fetch(url)
         except urllib.error.HTTPError as e:
@@ -314,6 +351,16 @@ def main():
             time.sleep(args.delay)
             continue
 
+        # The page's engine code must be the car's engine code when the VIN tells us.
+        pc = re.search(r"\(([^)]+)\)\s*$", str(d.get("engine_code") or ""))
+        if digit and pc and pc.group(1).strip().upper() != digit.upper():
+            V.update_spec_job(j["id"], "needs_review",
+                              error=f"page engine code [{pc.group(1)}] != VIN digit {digit}")
+            refused += 1
+            results.append({"job": j["id"], "cfg": cfg, "status": "engine_code_mismatch", "url": url})
+            time.sleep(args.delay)
+            continue
+
         fields = {k: v for k, v in d.items() if not k.startswith("_")}
         if args.dry_run:
             ok += 1
@@ -321,7 +368,7 @@ def main():
                             "fields": fields, "trans": d["_trans"], "url": url})
         else:
             sid, st = V.add_spec(j["year"], j["make"], j["model"],
-                                 engine_size=j["engine_size"], confidence="single_source",
+                                 engine_size=eng_c, confidence="single_source",
                                  sources=[url], researched_by="amsoil-batch", **fields)
             ntrans = 0
             for t in d["_trans"]:
@@ -329,7 +376,7 @@ def main():
                 qty = t[2] if len(t) > 2 else None
                 conf = "corroborated" if canonical_spec(code) in corrob else "single_source"
                 tid, tst = V.add_trans_spec(j["year"], j["make"], j["model"],
-                                            j["engine_size"], code,
+                                            eng_c, code,
                                             confidence=conf, sources=[url],
                                             researched_by="amsoil-batch",
                                             transmission_fluid_qty=(
@@ -337,7 +384,8 @@ def main():
                 if tid:
                     ntrans += 1
             V.update_spec_job(j["id"], "done" if sid or ntrans else "needs_review",
-                              error=None if (sid or ntrans) else "nothing written")
+                              error=None if (sid or ntrans) else (st or "nothing written"),
+                              result_spec_id=sid)
             ok += 1 if (sid or ntrans) else 0
             results.append({"job": j["id"], "cfg": cfg, "status": st if sid else "trans-only",
                             "spec_id": sid, "trans": ntrans, "fields": fields,

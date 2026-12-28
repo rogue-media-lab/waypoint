@@ -35,7 +35,7 @@ import json
 import os
 import sys
 
-sys.path.insert(0, os.path.expanduser("~/.hermes/scripts"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vehicle_db as V
 from waypoint_batch_specs import parse
 from filter_extract import extract_filters
@@ -67,8 +67,10 @@ def intake(text, year, make, model, engine_size=None, sources=None,
     if filters:
         base["filters_json"] = json.dumps(filters, sort_keys=True)
         out["parsed"]["filters"] = filters
-    if oil_oem and not base.get("oil_filter_oem"):
-        base["oil_filter_oem"] = oil_oem
+    # AMSOIL pages list aftermarket filters (WIX/AMSOIL): this is a filter PART,
+    # not the OEM number. Writing it to oil_filter_oem made it read back as OEM.
+    if oil_oem and not base.get("oil_filter_part"):
+        base["oil_filter_part"] = oil_oem
 
     # ---- 3. differentials, via the shared extractor ---------------------------
     diff_rows, transfer = extract_differentials(text or "")

@@ -41,46 +41,51 @@ and the nudge that shows up on its own.
 $ python3 scripts/vehicle_db.py recent-jobs
 [
   {
-    "id": 246,
-    "job_number": "226",
-    "description": "Front brakes",
+    "id": 293,
+    "job_number": "291",
+    "description": "Transmission diagnostic",
     "status": "complete",
-    "year": 2018,
-    "make": "NISSAN",
-    "model": "Altima"
+    "year": 2022,
+    "make": "CHEVROLET",
+    "model": "Silverado LTD"
   },
   {
-    "id": 247,
-    "job_number": "227",
+    "id": 299,
+    "job_number": "297",
+    "description": "Oil pressure diagnostic",
+    "status": "complete",
+    "year": 2009,
+    "make": "CHEVROLET",
+    "model": "Tahoe"
+  },
+  {
+    "id": 300,
+    "job_number": "298",
     "description": "Oil change",
     "status": "complete",
     "year": 2018,
-    "make": "NISSAN",
-    "model": "Altima"
-  },
-  {
-    "id": 248,
-    "job_number": "228",
-    "description": "Headlight bulb replacement (pair)",
-    "status": "complete",
-    "year": 2018,
-    "make": "CHEVROLET",
-    "model": "Tahoe"
+    "make": "MERCEDES-BENZ",
+    "model": "CLA-Class"
   },
   ... 7 more
 ]
 ```
 
-The hourly report is the one that keeps the day moving. `waypoint_job_check.py`
+The job check is the one that keeps the day moving. `waypoint_job_check.py`
 runs on cron, builds the text below from the database, and posts it to Discord —
-no LLM, no tokens, no API call except the weather:
+no LLM, no tokens, no API call except the weather. This is its real closing-time
+output against the shipped seed:
 
 ```bash
 $ python3 scripts/waypoint_job_check.py
-**WAYPOINT — Monday 10:50 AM**
-65°F Clear, wind 2mph | H 74° / L 40°
+🔒 **WAYPOINT — Closing time. Monday December 28.**
+46°F Clear, wind 4mph | H 55° / L 34°
+----------
+✅ **All jobs closed. Good close.**
 ----------
 ⏱ **Hours:** 0.0/27 billed — 27.0 to go (4.5/day needed over 6 days)
+💵 **Check (est.):** $900.00 as it stands — no banked work to lift it
+⚠️ **Unpaid (older weeks):** 1.7 hr outstanding · 2018 BUICK Encore — 1.7 hr (1 job, since 2026-12-23)
 ----------
 **Services this week:**
   ⬜ Oil Change
@@ -91,21 +96,19 @@ $ python3 scripts/waypoint_job_check.py
   ⬜ Transmission Flush
   ⬜ Alignment
   ⬜ Battery Service
-----------
-**Open Jobs (1):**
-  • 2018 FORD Escape — 219: Head gasket replacement
 ```
 
 It changes shape by time of day: start of day adds weather and the held-over jobs
-from previous days, hourly stays compact, and the 6 PM run flags anything still
-open as a carry-over. `vehicle_db.py weekly` returns the same hours as JSON when
-you want to compute with them instead of read them.
+from previous days, hourly stays compact, and the closing run flags anything
+still open as a carry-over and estimates the paycheck ($900 base + book-hour
+rate over the 27-hour goal). `vehicle_db.py weekly` returns the same hours as
+JSON when you want to compute with them instead of read them.
 
 ![The hourly report in Discord](pictures/screenshots/discord-hourly-report.png)
 
-Both blocks above are the real output of the shipped `database/seed_vehicle_data.db`.
-The seed is a historical snapshot, so the current week reads 0.0 billed until you
-log work yourself.
+All output blocks above are the real output of the shipped
+`database/seed_vehicle_data.db`. The seed is a historical snapshot, so the
+current week reads 0.0 billed until you log work yourself.
 
 Sub-second. Hands-free. No context switching.
 
@@ -117,7 +120,7 @@ We have [AllData](https://www.alldata.com/us/en) and [Identifix](https://www.ide
 
 It was created to help me better perform in the shop environment by being a personal assistant to me. I wanted two things initially. One, I wanted help with the vehicle I was working on. What are the torque specs for the water pump or the oil filter number. Often I was knee deep when I wanted this info. I wanted something I could talk with for this information. From diagnostics to general specs. Two, I wanted to keep track of hours and services I did in the shop. The shop runs on services like alignments and flushes. All important to the vehicle health as well as important metrics for the shop. I wanted to be reminded once an hour of the work I have done and what I had to look forward to. This was a nice way to drive my day.
 
-This repo is the concept as it is built. This is an AI assistant for the tech using [Hermes](https://hermes-agent.nousresearch.com/). I have [Hermes](https://hermes-agent.nousresearch.com/docs) on my laptop at home. I use the Hermes [gateway](https://hermes-agent.nousresearch.com/docs/user-guide/messaging/) to connect Waypoint to a [Discord](https://discord.com/) server that I created specifically for this. At work I can take a picture of the vin plate of the vehicle in Discord. Waypoint will decode the vehicle and give me back that information. Using a local SQL database, it will keep track of the information I ask for or give it, while working on the vehicle. It lets me know if I have seen it before and what I noticed or did the last time I had it. It uses OpenRouter with an API key for the brain (LLM). Typically run on DeepSeek V4.1 Flash with thinking on high or medium. GLM 5.2 or GLM 5.3 are also good, inexpensive models for this. Typically I put around $10.00 in the account and always have room left in the tank.
+This repo is the concept as it is built. This is an AI assistant for the tech using [Hermes](https://hermes-agent.nousresearch.com/). I have [Hermes](https://hermes-agent.nousresearch.com/docs) on my laptop — Waypoint is its own agent profile, so it rides to work with me. I use the Hermes [gateway](https://hermes-agent.nousresearch.com/docs/user-guide/messaging/) to connect Waypoint to a [Discord](https://discord.com/) server that I created specifically for this. At work I can take a picture of the vin plate of the vehicle in Discord. Waypoint will decode the vehicle and give me back that information. Using a local SQL database, it will keep track of the information I ask for or give it, while working on the vehicle. It lets me know if I have seen it before and what I noticed or did the last time I had it. It uses OpenRouter with an API key for the brain (LLM). Typically run on DeepSeek V4.1 Flash with thinking on high or medium. GLM 5.2 or GLM 5.3 are also good, inexpensive models for this. Typically I put around $10.00 in the account and always have room left in the tank.
 
 Waypoint uses many custom python scripts (tools) to work better for you and save on tokens. When called it uses the brain to use these tools to give you the information you request. The more you use it, the more information you give it, the more helpful it can be to you. With Discord I can speak directly with Waypoint, either through a chat channel or in the text box, making this hands free.
 
@@ -137,8 +140,12 @@ without mentioning the bot.
 - **Parts tracking** — add parts to jobs with cost/supplier
 - **Procedures** — document step-by-step work with difficulty ratings
 - **Inventory** — stock levels with reorder thresholds
-- **Hours reporting** — weekly summary (Mon-Sat) with goal tracking
+- **Tickets** — one ticket per vehicle visit; jobs are the services on it (status derives from its jobs)
+- **Hours reporting** — weekly summary (Mon-Sat) with goal tracking, plus daily/weekly report generators and a paycheck projection line
 - **Automated job check** — cron watchdog that posts morning/hourly/EOD briefings to Discord
+- **Specs library that compounds** — fluid capacities, torque values, filter cross-reference, battery and DTC data, built up through a batch spec-ingestion pipeline (AMSOIL fitment lookups, VIN enrichment)
+- **Doctor & backups** — `doctor` health checks on cron, nightly automatic backups of the database
+- **Voice channel gate** — an openWakeWord wake-word gate for hands-free Discord voice
 
 ## Quick start
 
@@ -159,26 +166,29 @@ or run `python3 scripts/vehicle_db.py init` against an empty file. See
 ## Architecture
 
 ```
-                 Discord #waypoint (thread + @mention)
+                 Discord #waypoint (thread + @mention, voice via wake gate)
                              |
                              v
              Hermes gateway - Waypoint's own profile,
-             own bot token, own system prompt
+             own bot token, own system prompt (SOUL.md persona)
                              |
         +--------------------+---------------------+
         |                    |                     |
-   vehicle_db.py     waypoint_job_check.py   helper scripts
-   (CLI, all ops)    (cron, hourly report)    (spec ingestion,
+   vehicle_db.py +      waypoint_job_check.py   reports & maintenance
+   wp_* CLI modules    (cron, hourly report)    (daily/weekly/paycheck,
+   (CLI, all ops,        |                      doctor, backup, spec
+    tickets, clock)      |                       pipeline workers)
         |                    |                 filter crossref,
         +----------+---------+                 VIN enrichment)
                    |
-          vehicle_data.db (SQLite, 28 tables)
+          vehicle_data.db (SQLite, 30 tables live; the shipped seed
+                          carries 27 — the PII tables never export)
                    |
         +----------+------------+
         |                       |
    book times              specs library
-   (labor_times)           (transmission, fluid, torque,
-                            filter, battery, DTC)
+   (labor_times,           (transmission, fluid, torque,
+    tickets)                filter, battery, DTC)
 ```
 
 ### Data Flow
@@ -199,56 +209,44 @@ or run `python3 scripts/vehicle_db.py init` against an empty file. See
 ```
 waypoint/
 ├── README.md                          ← you are here
-├── .gitignore
+├── SOUL.md                            ← the agent's persona / system prompt
+├── NOTES.md                           ← operational notes & conventions (live profile copy)
+├── WAYPOINT_AUDIT_v1.md               ← the 2026-11-10 system audit that drove the overhaul
 ├── scripts/
 │   ├── vehicle_db.py                  ← main CLI (all database operations)
-│   ├── waypoint_job_check.py          ← cron watchdog (hourly report)
+│   ├── wp_cli.py / wp_jobs.py / wp_clock.py / wp_tickets.py
+│   │                                  ← CLI modules: job refs, complete guards, clock, tickets
+│   ├── wp_common.py / wp_paths.py / wp_doctor.py / wp_filters.py
+│   │                                  ← shared helpers, path loading, health checks, filter lookups
+│   ├── waypoint_job_check.py          ← cron watchdog (hourly report + paycheck projection)
+│   ├── waypoint_daily_report.py / waypoint_weekly_report.py / waypoint_job_report.py
+│   ├── waypoint_backup.py             ← nightly database backup
+│   ├── waypoint_doctor_cron.py        ← cron wrapper for health checks
 │   ├── waypoint_export_cloud.py       ← PII-free export gate (produces the seed)
 │   ├── waypoint_intake.py             ← VIN plate / invoice ingestion
-│   ├── waypoint_enrich_vin.py         ← NHTSA decode + spec fill
-│   ├── waypoint_batch_specs.py        ← bulk spec backfill
-│   ├── waypoint_backfill_engine_codes.py
-│   ├── waypoint_backfill_filters.py
-│   ├── waypoint_engine_refine.py
+│   ├── waypoint_batch_specs.py / waypoint_spec_worker.py
+│   │                                  ← bulk spec backfill + cron worker that drains spec_jobs
 │   ├── waypoint_coverage.py           ← spec coverage audit
-│   ├── waypoint_range_audit.py        ← year-range sanity audit
-│   ├── spec_research.py               ← spec sourcing
-│   ├── canonicalize_specs.py
-│   ├── amsoil_resolve.py              ← AMSOIL fluid lookup
-│   ├── amsoil_fetch_save.py
-│   ├── diff_extract.py                ← differential spec extraction
-│   ├── filter_extract.py
-│   ├── filter_crossref_setup.py
-│   ├── filter_report.py
-│   └── config_ranges_setup.py
-│
-│   (plus one-off migration runners kept for history: waypoint_generations.py,
-│    waypoint_rerun_resolved.py, waypoint_engine_split_test.py)
+│   ├── canonicalize_specs.py / amsoil_resolve.py / amsoil_fetch_save.py
+│   ├── diff_extract.py / filter_extract.py / filter_report.py
+│   ├── wp_voice_wake_gate.py           ← openWakeWord voice-channel gate (+ test_*_gate.py tests)
+│   ├── migrations/                    ← m001–m005 numbered schema migrations
+│   ├── tests/                         ← CLI unit tests (test_wp.py, test_paycheck.py)
+│   └── archive/2026-10-research/      ← retired one-shot research/migration runners
 ├── database/
 │   ├── seed_vehicle_data.db          ← committed demo DB (sanitised shop data, no PII)
 │   └── schema.sql                     ← schema-only dump (for fresh installs)
 ├── skills/
-│   ├── waypoint-service-jobs/         ← Hermes skill: record/complete jobs
+│   ├── waypoint-shop/                 ← the one Hermes skill (vehicles, jobs, clock, hours)
 │   │   ├── SKILL.md
-│   │   └── references/
-│   │       ├── cli-cheat-sheet.md
-│   │       ├── labor-times.md
-│   │       ├── vehicle-identification.md
-│   │       ├── 6f35-torque-converter-diagnostics.md
-│   │       └── re7r01b-transmission-service.md
-│   ├── waypoint-vehicle-data/         ← Hermes skill: Discord data capture
-│   │   ├── SKILL.md
-│   │   ├── references/
-│   │   │   ├── schema.md
-│   │   │   ├── json-schema.md
-│   │   │   ├── labor-times.md
-│   │   │   └── mercedes-parts.md
-│   │   └── scripts/
-│   │       └── waypoint_job_check.py  ← reference copy (keep in sync with /scripts/)
-│   └── waypoint-hours-query/          ← Hermes skill: hours/payroll queries
-│       └── SKILL.md
+│   │   ├── references/                ← shop reference library (diagnostics, specs, pay, reports…)
+│   │   ├── templates/                 ← reassembly checklist template
+│   │   └── scripts/                   ← image describe / vision-model helpers
+│   └── waypoint/
+│       └── wp-voice-wake-gate/        ← skill for maintaining the voice wake-word gate
 ├── config/
-│   └── discord-config.yaml            ← Discord channel config snippet
+│   ├── discord-config.yaml            ← Discord channel config snippet
+│   └── waypoint_paths.example.yaml    ← path config template
 └── references/
     ├── waypoint-vs-carus-tech-workflow.md   ← gap analysis (Waypoint vs CarUs web app)
     └── carus-specs/                          ← CarUs vehicle spec YAML files
@@ -257,6 +255,11 @@ waypoint/
             ├── oil_reset.yml
             └── services.yml
 ```
+
+The three separate skills this repo used to ship (`waypoint-service-jobs`,
+`waypoint-vehicle-data`, `waypoint-hours-query`) were consolidated into the
+single `waypoint-shop` skill — same coverage, half the token weight, no
+duplicated reference files.
 
 ## Installation
 
@@ -322,10 +325,13 @@ Both of those assume the config from above points at
 `WAYPOINT_DB` instead, write the file to whatever path that variable names.
 
 > **Privacy note:** The committed `database/seed_vehicle_data.db` is real
-> shop data with identity removed: the `customers` table ships empty,
-> `customer_id` is nulled, VINs are replaced with `DEMO…` placeholders, and
-> names, phone numbers and street addresses are redacted out of every free-text
-> column by
+> shop data with identity removed: the `customers` table never exports at
+> all (same for `decode_cache` and `spec_jobs`, which are keyed by real
+> VINs), `customer_id` is nulled, VINs are replaced with `DEMO…` placeholders,
+> license plates are scrubbed (the `vehicles.plate` column ships NULL and
+> plate values are redacted out of free text — a plate is a lookup key to
+> the registered owner, same as a VIN), and names, phone numbers and street
+> addresses are redacted out of every free-text column by
 > `scripts/waypoint_export_cloud.py`. That script re-scans its own output and
 > refuses to write a database that still trips a detector. The
 > `database/vehicle_data.db` filename is gitignored so your own live database
@@ -342,13 +348,16 @@ cp scripts/*.py "$PROFILE/scripts/"
 chmod +x "$PROFILE/scripts/vehicle_db.py" "$PROFILE/scripts/waypoint_job_check.py"
 ```
 
-### 5. Install the skills into the profile
+### 5. Install the skill and persona into the profile
 
 ```bash
-cp -r skills/waypoint-service-jobs "$PROFILE/skills/"
-cp -r skills/waypoint-vehicle-data "$PROFILE/skills/"
-cp -r skills/waypoint-hours-query "$PROFILE/skills/"
+cp -r skills/waypoint-shop "$PROFILE/skills/"
+cp -r skills/waypoint "$PROFILE/skills/"
+cp SOUL.md "$PROFILE/"    # the persona / system prompt
 ```
+
+`SOUL.md` is optional — without it you get the same CLI and skill, just with
+your agent's default voice instead of Waypoint's.
 
 ### 6. Verify
 
@@ -406,9 +415,12 @@ them; the command above only reloads the Waypoint entry.
 ## CLI Reference
 
 All commands: `python3 ~/.hermes/profiles/waypoint/scripts/vehicle_db.py <command> [args...]`
-(or `vehicle_db.py` directly once that directory is on your `PATH`).
+(or `vehicle_db.py` directly once that directory is on your `PATH`). Everything
+returns JSON; exit 0 is ok, 1 is refused or unknown. `vehicle_db.py help` prints
+the full usage screen — this table is the condensed tour.
 
-**Note:** `--help` does not work. Positional commands only.
+Anywhere a `<job>` is taken, `#219` means job_number, `id:239` means database
+id, and a bare number is refused when it could name two different jobs.
 
 ### Vehicles
 
@@ -416,29 +428,61 @@ All commands: `python3 ~/.hermes/profiles/waypoint/scripts/vehicle_db.py <comman
 |---------|---------|---------|
 | `decode-vin` | `decode-vin 1N4BL3DZ4PN123456` | NHTSA VIN decode (free, no key) |
 | `find-or-create` | `find-or-create 1N4BL3DZ4PN123456 2023 Nissan Murano` | Dedup by VIN, then year/make/model |
-| `find-or-create` | `find-or-create NULL 2017 Ford Escape` | No VIN — pass NULL |
+| `vehicle-note` | `vehicle-note 16 "coolant was pink-ish"` | Append a dated note to a vehicle |
+| `photo-add` | `photo-add job #219 /tmp/vin.jpg vin-plate` | File a photo against a job/vehicle |
 
-### Jobs
+### Jobs & Clock
 
 | Command | Example | Purpose |
 |---------|---------|---------|
-| `job` | `job 5 "Oil change and rotation"` | Create active job |
-| `complete` | `complete 12 60` | Mark complete with time in **minutes** |
-| `job-details` | `job-details 12` | Full job JSON (vehicle, parts, procedures) |
-| `active-jobs` | `active-jobs` | All open/active jobs |
-| `recent-jobs` | `recent-jobs` | Last 10 jobs |
+| `job` | `job 5 "Oil change and rotation"` | Create active job on the vehicle's open ticket |
+| `book` | `book #219 3.0` | Set the quoted (book) time — never touches actual time |
+| `complete` | `complete #219 1.5h [--type warranty --reason "comeback"]` | Close with time (minutes or `1.5h`) |
+| `clock-start` / `clock-pause` / `clock-status` | `clock-start #219 "draining fluid"` | Live clock segments; `clock-mark` for checkpoints |
+| `job-details` / `job-find` | `job-find "Escape head gasket"` | Full JSON / text search |
+| `job-note` / `job-notes` | `job-note #219 "customer will return Friday"` | Append-only notes with removal + undelete |
+
+### Tickets
+
+| Command | Example | Purpose |
+|---------|---------|---------|
+| `tickets` | `tickets [--all]` | Open tickets (one per vehicle visit) |
+| `ticket` | `ticket T12` | The ticket and every job on it |
+| `ticket-complete` | `ticket-complete T12` | Complete every open job on the ticket at book time |
+| `ticket-mileage` | `ticket-mileage T12 91250` | Mileage for the visit |
+
+### Corrections (all guarded, all audited)
+
+| Command | Example | Purpose |
+|---------|---------|---------|
+| `job-time` | `job-time #219 90 "re-measured"` | Patch time on a COMPLETE job — never touches `end_date` |
+| `reopen` | `reopen #219 "closed by mistake"` | Put a completed job back to active |
+| `part-delete` / `part-undelete` | `part-delete 88 "wrong part"` | Soft delete + restore via the audit trail |
+| `deletions` | `deletions` | The soft-delete audit trail |
+
+Billed values are immutable once a job is closed — a second `complete` that
+would change them is refused, and a deliberate correction requires a reason and
+lands in the audit trail.
 
 ### Labor Times
 
 | Command | Example | Purpose |
 |---------|---------|---------|
-| `labor-lookup` | `labor-lookup "alignment"` | Search all labor times |
 | `labor-lookup` | `labor-lookup "control arm" Ford Escape 2018` | Vehicle-specific filter |
-| `labor-add` | `labor-add "Coolant flush" 0.8` | Add labor reference (hours) |
-| `labor-add` | `labor-add "Control Arms" 3.0 Suspension Ford Escape 2013 2019` | Vehicle-specific |
+| `labor-add` | `labor-add "Control Arms" 3.0 Suspension Ford Escape 2013 2019` | Add vehicle-specific book time |
 | `labor-update` | `labor-update 17 "Alignment" 1.2` | Update existing entry |
-| `labor-list` | `labor-list` | All stored labor times |
 | `labor-list` | `labor-list Ford Escape 2018` | Filtered by vehicle |
+
+### Specs, Fluids & Filters
+
+| Command | Example | Purpose |
+|---------|---------|---------|
+| `spec-lookup` | `spec-lookup 2018 Ford Escape - 1.5L` | Engine-matched spec row (ambiguity is an error, never a guess) |
+| `fluid-lookup` | `fluid-lookup 2018 Ford Escape` | Fluid capacities/types |
+| `torque-lookup` | `torque-lookup wp` | Torque values by component code |
+| `filter-for` | `filter-for 16` | Vehicle → spec → oil filter → cross-ref → shelf |
+| `filter-lookup` | `filter-lookup VO88` | Cross-reference group (VO88 = WIX 57060) |
+| `dtc-lookup` | `dtc-lookup P0301` | DTC library + what was seen on it |
 
 ### Stats & Reporting
 
@@ -446,48 +490,55 @@ All commands: `python3 ~/.hermes/profiles/waypoint/scripts/vehicle_db.py <comman
 |---------|---------|---------|
 | `stats` | `stats` | Daily stats (active jobs, time entries) |
 | `weekly` | `weekly` | Work-week summary (Mon-Sat) with goal tracking |
+| `payment-set` / `payment-report` | `payment-set 239 paid` | Paid/loaned/no-charge tracking |
 
-### Other
+### Shop Ops
 
 | Command | Example | Purpose |
 |---------|---------|---------|
-| `part` | `part 12 "NGK spark plugs"` | Add part to job |
-| `procedure` | `procedure 12 "Remove cover bolts"` | Add procedure step |
-| `inventory` | `inventory "Oil filter"` | Stock new item |
-| `low-stock` | `low-stock` | Items at/below reorder level |
-| `init` | `init` | Initialize fresh database |
+| `part` | `part #219 --number XF-100 "Motorcraft oil filter"` | Add part to job |
+| `procedure` | `procedure #219 --title "Reassembly" "Torque cover bolts"` | Steps auto-number |
+| `inventory` / `low-stock` | `inventory "Oil filter" --qty 12` | Stock with reorder levels |
+| `doctor` | `doctor` | Health checks (integrity, clock segments, hours logic) |
+| `init` | `init` | Initialize fresh database (idempotent) |
 
 ## Database Schema
 
 SQLite database at `~/.hermes/data/vehicle_data.db`. See `database/schema.sql`
 for the full DDL. Key tables:
 
-28 tables, grouped by job:
+30 tables live (27 in the shipped seed — the three identity/PII tables never
+export), grouped by job:
 
 | Group | Tables |
 |-------|--------|
-| Service record | `vehicles`, `jobs`, `job_parts`, `procedures`, `job_time_entries`, `photos` |
-| Shop ops | `labor_times`, `inventory`, `inventory_transactions`, `plate_history`, `identity_audit` |
+| Service record | `vehicles`, `jobs`, `tickets`, `job_parts`, `procedures`, `job_time_entries`, `photos` |
+| Shop ops | `labor_times`, `inventory`, `inventory_transactions`, `plate_history`, `identity_audit`, `deletions` |
 | Specs library | `vehicle_specs`, `spec_jobs`, `transmission_specs`, `fluid_specs`, `fluid_applications`, `torque_specs`, `differential_specs`, `battery_specs`, `battery_groups`, `config_ranges`, `filter_crossref`, `filter_stock`, `transmission_aliases` |
 | Diagnostics | `dtc_library`, `dtc_events` |
-| Customer identity | `customers` — empty in the shipped seed |
-| Cache | `decode_cache` — never exported (keyed by real VINs) |
+| Never exported | `customers` (the PII table), `decode_cache` and `spec_jobs` (keyed by real VINs) |
+
+A **ticket** is one vehicle visit; its jobs are the services performed on that
+visit. New work on a car joins its open ticket. A ticket's status derives from
+its jobs — complete with labor means paid, active means not. The cutover
+(migration `m004`) ticketed current work and all open jobs; older closed jobs
+have no ticket by design.
 
 The specs library is the part that compounds: every vehicle you work on adds
 fluid capacities, torque values, filter numbers and DTC history that the next
 job on that platform can use. `spec_jobs` links a spec set to the VIN that
-verified it.
+verified it — in the live database; it never exports.
 
 ### Current Data
 
-Shipped seed, 2,577 rows total:
+Shipped seed, 2,940 rows total:
 
-- 148 vehicles (VINs replaced with `DEMO…` placeholders)
-- 250 jobs
-- 79 labor time references
-- 73 job parts, 85 procedures, 14 time entries
-- 135 spec rows plus 1,769 transmission/fluid/filter/config rows
-- 0 customer rows
+- 174 vehicles (VINs replaced with `DEMO…` placeholders, plates stripped)
+- 312 jobs, 28 tickets
+- 84 labor time references
+- 96 job parts, 157 procedures, 29 time entries, 30 photos
+- 165 vehicle spec rows plus ~1,900 transmission/fluid/filter/config rows
+- 0 customer rows — the table is not shipped at all
 
 ## Automated Job Check (Cron)
 
@@ -520,6 +571,16 @@ hermes --profile waypoint cron create \
   --no-agent \
   --deliver "discord:#labs-lounge"
 ```
+
+The live system runs two more no-agent cron jobs beside the job check:
+
+- **Doctor** — `waypoint_doctor_cron.py` wraps `vehicle_db.py doctor` for
+  health checks (DB integrity, clock segments, hours logic).
+- **Nightly backup** — `waypoint_backup.py` at 02:00, rotating daily/weekly
+  copies under `~/.hermes/data/backups/`. The database is the single source
+  of truth; the backup is the only copy of it that survives a bad write.
+- **Spec worker** — `waypoint_spec_worker.py` every 30 minutes during shop
+  hours, draining the `spec_jobs` queue (silent when idle).
 
 ## Key Concepts
 
@@ -561,9 +622,10 @@ open -> active -> complete
    Always use COALESCE in hours queries or totals will be wrong.
 4. **Never guess VINs from unreadable photos.** If NHTSA decode returns
    `error_code != "0"`, STOP. Wait for a cleaner photo or verbal confirmation.
-5. **Timezone: SQLite `datetime('now')` returns UTC.** The script uses
-   `datetime('now', 'localtime')` throughout. If timestamps look off, check
-   for bare `datetime('now')` missing the `'localtime'` modifier.
+5. **Timezone: business dates are local, audit columns are UTC.** `start_date`,
+   `end_date` and anything a report reads are local time; `created_at` /
+   `updated_at` are UTC audit columns — never use them for "today". If
+   timestamps look off, check which of the two you are reading.
 6. **`job_number` is TEXT UNIQUE.** Non-integer job numbers break the
    auto-increment counter (CAST returns NULL, counter resets to "1").
 7. **SELECT before UPDATE.** Never run `UPDATE jobs SET ... WHERE id=N`
@@ -610,11 +672,12 @@ command in the CLI reference above was added because I needed it on a
 specific car, on a specific day.
 
 This repo is the public-facing, PII-stripped version. The committed seed is
-an export of the live shop database — 148 vehicles and 250 jobs — with the
-customer table dropped, VINs replaced and free text scrubbed. The structure,
-the schema, the cron, the pitfalls — all of that came from real use. If
-something here is rough around the edges, that's because it had to ship
-to the bay first and get polished later.
+an export of the live shop database — 174 vehicles and 312 jobs — with the
+customer table dropped, VINs and plates replaced, and free text scrubbed
+(names, phone numbers, street addresses). The structure, the schema, the
+cron, the pitfalls — all of that came from real use. If something here is
+rough around the edges, that's because it had to ship to the bay first and
+get polished later.
 
 If you're an independent tech who's tired of fighting Tekmetric to log
 a brake job, this might be useful. PRs welcome — keep it SQLite, keep

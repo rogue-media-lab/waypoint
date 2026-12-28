@@ -47,7 +47,10 @@ import urllib.request
 
 API = "https://api-1.amsoil.com/api/"
 LOOKUP_CODE = "autoandlighttruck"
-CACHE = os.path.expanduser("~/.hermes/profiles/sage/cache/scratch/amsoil_fitment_cache.json")
+# Waypoint-owned cache (was pointed at the old sage profile's scratch dir, which is
+# another agent's space AND pruned after 24 h idle). cache/amsoil is not pruned.
+CACHE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                     "cache", "amsoil", "amsoil_fitment_cache.json")
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/131.0.0.0 Safari/537.36")
 HDRS = {"User-Agent": UA,
@@ -73,6 +76,7 @@ def _load():
 def _save():
     if _cache is not None:
         try:
+            os.makedirs(os.path.dirname(CACHE), exist_ok=True)
             json.dump(_cache, open(CACHE, "w"), indent=1)
         except Exception:
             pass
@@ -193,8 +197,13 @@ MODEL_ALIASES = {
 }
 
 
-def resolve(year, make, model, engine=None, verbose=False):
-    """Return dict with resolved ids/values + a canonical lookup URL."""
+def resolve(year, make, model, engine=None, verbose=False, vin_digit=None):
+    """Return dict with resolved ids/values + a canonical lookup URL.
+
+    vin_digit: VIN position 8 when the make encodes the engine there. AMSOIL brackets
+    that same character ("Engine Code [J] ESA J"), so it picks the one engine among
+    same-displacement candidates. With several candidates and no digit to choose,
+    status is 'ambiguous' and no URL is returned - never a silent pick."""
     out = {"year": year, "db_make": make, "db_model": model, "db_engine": engine,
            "make": None, "model": None, "engine": None, "url": None,
            "status": None}
@@ -213,13 +222,24 @@ def resolve(year, make, model, engine=None, verbose=False):
         eng = None
         if engine:
             engs = engines(year, mk["id"], md["id"])
-            m = re.match(r"\s*(\d+(?:\.\d+)?)\s*L\s*[- ]?\s*(?:V|I|L|H)?\s*(\d+)", str(engine), re.I)
+            # displacement is enough to narrow the list ("6.4L" with no cylinders
+            # used to fall through to a fuzzy pick across EVERY engine)
+            m = re.match(r"\s*(\d+(?:\.\d+)?)\s*L", str(engine), re.I)
             if m:
                 disp = m.group(1).replace(".", "")
                 want = f"{disp[0]}-{disp[1:]}" if len(disp) > 1 else disp
                 cand = [e for e in engs if slugify(e.get("value")).startswith(f"{want}l")]
                 if not cand:
                     cand = [e for e in engs if str(engine).split("L")[0].strip(" .") in str(e.get("value"))]
+                if vin_digit and cand:
+                    dig = [e for e in cand
+                           if re.search(r"\[\s*%s\s*\]" % re.escape(vin_digit), str(e.get("value")), re.I)]
+                    if dig:
+                        cand = dig
+                if len(cand) > 1:
+                    out["engine_candidates"] = [e.get("value") for e in cand]
+                    out["status"] = "ambiguous: %d engines share this displacement" % len(cand)
+                    return out
                 eng = _best(engine, cand or engs) if (cand or engs) else None
             else:
                 eng = _best(engine, engs)

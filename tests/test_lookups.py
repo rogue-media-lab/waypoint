@@ -25,16 +25,20 @@ def test_labor_lookup_is_case_insensitive(module, db):
 
 def test_all_labor_times_full_filter(module, db):
     """Vehicle-specific rows come first, then global (make IS NULL) fallbacks —
-    the query unions them on purpose so a tech always sees something usable."""
+    the query unions them on purpose so a tech always sees something usable.
+
+    Makes are stored in the live canonical UPPERCASE form (normalize_make),
+    so that is what a filtered read returns."""
     rows = module.all_labor_times(make="Ford", model="Escape", year=2018)
-    assert all(r["make"] in (None, "Ford") for r in rows)
-    escape = [r for r in rows if r["make"] == "Ford"]
+    assert all(r["make"] in (None, "FORD") for r in rows)
+    assert [r for r in rows if r["make"] == "FORD"] == rows[:2]  # specific first
+    escape = [r for r in rows if r["make"] == "FORD"]
     assert len(escape) == 2
     assert {r["hours"] for r in escape} == {3.0, 3.4}
 
 
 def test_all_labor_times_unfiltered_count(module, db):
-    assert len(module.all_labor_times()) == 79
+    assert len(module.all_labor_times()) == 84
 
 
 def test_torque_lookup_by_component_code(module, db):
